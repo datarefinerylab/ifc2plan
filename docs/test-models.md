@@ -53,6 +53,7 @@ every space outline extracted.
 | `smiley-west` | Smiley West, 10 terraced houses | IFC4 | m | 5.8 MB | 5 | 140 | 558 `IfcFacetedBrep`, 950 `IfcExtrudedAreaSolid`, 410 `IfcMappedItem` | yes — 596 intersections on `EG` |
 | `pcert-ifc4` | PCERT sample scene, architecture | IFC4 | mm | 220 KB | 1 | 2 | 12 `IfcTriangulatedFaceSet`, 2 `IfcExtrudedAreaSolid` | yes — 7 intersections |
 | `pcert-ifc4x3` | PCERT sample scene, architecture | IFC4X3_ADD2 | mm | 216 KB | 1 | 2 | 12 `IfcTriangulatedFaceSet` | yes — 7 intersections |
+| `wall-with-window` | One wall, one opening, one window | IFC4 | mm | 12 KB | 1 | 0 | 3 `IfcExtrudedAreaSolid` | yes — 1 intersection, after #48 |
 
 ### What each one is for
 
@@ -71,6 +72,13 @@ every space outline extracted.
 - **`pcert-ifc4` / `pcert-ifc4x3`** — small, and the only files here with tessellated
   bodies. The IFC4X3 one is the only IFC4X3 model in the set; the tool handles it today
   and this is what would catch that changing.
+- **`wall-with-window`** — not a building, and here for one property: it carries a second
+  `IfcContext` (an `IfcProjectLibrary` beside the `IfcProject`), which stops ifcopenshell
+  resolving the file's length unit. `create_shape` then returns raw millimetres while
+  every other model in this table gets metres, and the extractor used to write this 3 m
+  wall to the CSV as a 3,000 m one while reporting "Valid geometries: 100%". It is the
+  reproduction for **#48** and the only file here where the units the kernel returns are
+  not the units it documents. 12 KB, so it costs nothing to keep.
 
 ### What these do *not* cover
 

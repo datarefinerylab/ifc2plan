@@ -69,6 +69,20 @@ MODELS = {
         "sha256": "a42962f9e2068040ac96636b1e7f6117150b6c0e3371f81088721b22796e463f",
         "note": "IFC4X3_ADD2, the only IFC4X3 model here.",
     },
+    "wall-with-window": {
+        "url": (
+            "https://raw.githubusercontent.com/buildingSMART/Sample-Test-Files/main/"
+            "IFC%204.0.2.1%20(IFC%204)/ISO%20Spec%20-%20ReferenceView_V1.2/"
+            "wall-with-opening-and-window.ifc"
+        ),
+        "filename": "wall-with-opening-and-window.ifc",
+        "sha256": "73b0e45d931d5dc13bfee5fdc7bd80f796526445458b2de74c4168d209097832",
+        "note": (
+            "IFC4, mm, one wall and one window. Carries a second IfcContext "
+            "(IfcProjectLibrary) that stops ifcopenshell converting units - the "
+            "reproduction for #48. 12 KB."
+        ),
+    },
 }
 
 

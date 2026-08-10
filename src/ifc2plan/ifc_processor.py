@@ -13,11 +13,12 @@ import networkx as nx
 from ifcopenshell.util.element import get_decomposition
 from shapely.geometry import Polygon, LineString
 from shapely.ops import polygonize, unary_union
+import shapely.affinity
 from tqdm import tqdm
 from multiprocessing import Pool, cpu_count
 from functools import partial
 
-from geometry_engine import IFCGeometryProcessor, SLOW_ELEMENT_SECONDS
+from geometry_engine import IFCGeometryProcessor, SLOW_ELEMENT_SECONDS, mesh_unit_correction
 from collections import Counter, defaultdict
 
 
@@ -664,7 +665,7 @@ def _polygon_from_edges(shape):
         return None
 
 
-def space_outline_polygon(space, settings):
+def space_outline_polygon(space, settings, unit_correction=1.0):
     """
     The plan outline of a single IfcSpace, or None.
 
@@ -672,6 +673,13 @@ def space_outline_polygon(space, settings):
     same way everywhere. Spaces are never sectioned: a FootPrint curve already is
     the plan geometry, and the 6 spaces that do have a Body are handled by the
     same call through geometry_from_shape's graph-based branch.
+
+    `unit_correction` is `mesh_unit_correction` for the file this space came from
+    - 1.0 unless create_shape failed to resolve the file's units (#48). Spaces
+    take none of the mesh path, so they need it applied here or not at all, and
+    an outline is the one place the error compounds: it is an area, so a
+    thousand-fold unit error reads as a millionfold one. The caller passes it
+    because it is measured once per file, not once per space.
 
     Returns:
         (polygon, reason) - reason is None on success, otherwise a short string
@@ -693,6 +701,13 @@ def space_outline_polygon(space, settings):
 
     if polygon is None:
         return None, "no polygon could be built from the shape"
+
+    # Before the checks below, not after: the degenerate-area threshold is in
+    # square metres, so it can only judge a polygon that is already in metres.
+    if unit_correction != 1.0:
+        polygon = shapely.affinity.scale(
+            polygon, xfact=unit_correction, yfact=unit_correction, origin=(0, 0))
+
     if not polygon.is_valid:
         polygon = polygon.buffer(0)
     if polygon.is_empty or not polygon.is_valid:
@@ -1048,6 +1063,9 @@ def process_storeys(context):
 
     processor = IFCGeometryProcessor(context['engine'])
     space_settings = space_geometry_settings()
+    # Measured once for the whole run. The mesh path applies its own copy of this
+    # inside the processor; spaces never go through it, so they need it here (#48).
+    space_correction = mesh_unit_correction(model)
 
     # Process each storey individually (OPTIMIZATION: only load elements for current storey)
     for position, (idx, storey) in enumerate(selected, start=1):
@@ -1175,7 +1193,8 @@ def process_storeys(context):
         # Spaces, from their footprint rather than a section
         space_failures = []
         for space in storey_spaces:
-            polygon, reason = space_outline_polygon(space, space_settings)
+            polygon, reason = space_outline_polygon(
+                space, space_settings, unit_correction=space_correction)
             if polygon is None:
                 space_failures.append((space, reason))
                 continue
@@ -1250,6 +1269,9 @@ def process_storeys_space_only(context):
 
     # Setup geometry settings ONCE (moved outside loop - OPTIMIZATION)
     settings = space_geometry_settings()
+    # This path builds no meshes at all, so it is the only place the correction
+    # can be applied for --space-only runs (#48).
+    unit_correction = mesh_unit_correction(model)
 
     for position, (idx, s0) in enumerate(selected, start=1):
         name = s0.Name or f"Level_{s0.id()}"
@@ -1276,7 +1298,8 @@ def process_storeys_space_only(context):
         # which not one space in the example file has - that discarded every
         # space in the model before geometry was ever tried.
         for space in progress(spaces, desc=f"Processing {name}", leave=False):
-            polygon, reason = space_outline_polygon(space, settings)
+            polygon, reason = space_outline_polygon(
+                space, settings, unit_correction=unit_correction)
 
             if polygon is None:
                 failures.append((space, reason))

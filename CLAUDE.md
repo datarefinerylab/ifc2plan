@@ -30,8 +30,8 @@ Research tool; outputs feed downstream ML / analysis work and a planned publicat
 - There **is** CI and a test suite: `.github/workflows/tests.yml` runs pytest on every
   PR and on pushes to `main`, matrixed over Python 3.9 and 3.13 (deliberately different
   `ifcopenshell` versions — 3.9 pins 0.8.4.post1, the last release supporting it).
-  `tests/` holds 13 files that collect to ~230 tests, driven by `pytest.ini`; run them
-  with `pytest` from the repo root (222 passed / 7 skipped / 2 xfailed in ~48 s on a
+  `tests/` holds 15 files that collect to ~270 tests, driven by `pytest.ini`; run them
+  with `pytest` from the repo root (252 passed / 19 skipped / 2 xfailed in ~95 s on a
   machine without the private models). Markers: `example` (committed public model),
   `open_model` (committed open-access IFC4 set), `synthetic` (the generated IFC4
   fixture), `private` (gitignored KAAN models, auto-skips), `slow` (full run over a
@@ -43,9 +43,10 @@ Research tool; outputs feed downstream ML / analysis work and a planned publicat
   - `examples/data/Shependomlaan/IFC Schependomlaan.ifc` (47 MB) — **IFC2X3,
     millimetres**. The realistic one: non-manifold door geometry, storeys whose geometry
     sits far from their datum.
-  - `examples/data/open/` (5 files, 19 MB) — licence-checked open-access **IFC4/IFC4X3**,
-    four declaring **metres**. Sourced, so `examples/fetch_open_models.py` records each
-    URL and SHA-256.
+  - `examples/data/open/` (6 files, 19 MB) — licence-checked open-access **IFC4/IFC4X3**,
+    three declaring **metres**. Sourced, so `examples/fetch_open_models.py` records each
+    URL and SHA-256. The 12 KB `wall-with-opening-and-window.ifc` is not a building: it
+    is the file whose units `create_shape` silently fails to convert (#48).
   - `examples/data/synthetic/synthetic-ifc4.ifc` (257 KB) — **generated** by
     `examples/make_synthetic_ifc4.py`. The only committed model containing
     `IfcPolygonalFaceSet` (#20); see "Known Weak Spots".
@@ -141,9 +142,24 @@ Useful priors when debugging — verify before acting on any of them:
   where to add one; it is generated, so anything it needs to contain can just be written.
 - **Units are the trap in anything touching heights** (the rest of issue #3 is fixed —
   see "Section Height" above). `IfcBuildingStorey.Elevation` is in raw **model units**
-  (6000 here), while ifcopenshell hands back geometry already converted to **metres**
+  (6000 here), while ifcopenshell hands back geometry *usually* converted to **metres**
   (5.91). Never compare the two directly: go through `storey_elevation_metres`, which
   applies `ifcopenshell.util.unit.calculate_unit_scale(model)` (0.001 on this model).
+- **`create_shape` does not always return metres, and never says which it returned**
+  (#48, fixed). A file carrying a second `IfcContext` — an `IfcProjectLibrary` beside
+  the `IfcProject` — makes the kernel resolve no length unit at all and hand back raw
+  file units. Confirmed by construction, not inferred: removing the library from
+  `wall-with-opening-and-window.ifc` makes it convert, and adding a bare one to
+  `pcert-ifc4` (which converts) breaks it, turning an 18.5 m² room into 18,495,000 m².
+  Because it is an area, the space path squares the error. There is no API for this:
+  the `LENGTH_UNIT` setting is inert (the kernel overwrites it from the file and never
+  writes back what it resolved), so `mesh_unit_correction` (`geometry_engine.py`)
+  **measures** the kernel — comparing the mesh it returns against a world placement
+  computed independently by `ifcopenshell.util.placement`, which applies no conversion.
+  Measured, not assumed, so a future ifcopenshell that fixes this makes the correction a
+  no-op rather than a double-scaling. It applies in two places, and both are needed:
+  `_convert` for meshes, and `space_outline_polygon(..., unit_correction=)` for spaces,
+  which take none of the mesh path.
 - **Counters on the geometry engine are per element, not per solid.** `intersect_with_plane`
   sections each solid separately, so anything counted inside `_closed_rings` counts solids.
   `elements_affected` is bumped once per element by `intersect_with_plane` itself for this
@@ -159,16 +175,18 @@ Useful priors when debugging — verify before acting on any of them:
   (`Axis`/`Curve2D`, no `Body`); on the private `matchbox` model it's 64
   `IfcBeam` elements (`Axis`/`MappedRepresentation`, no `Body`) — see #44 for
   whether that geometry is recoverable rather than just correctly named.
-- **`to_wkt()` at the one call site in `FloorWKTFormatter.process`
-  (`formatters.py:600`) rounds to 6 decimal places by default, and nothing
-  re-validates after that rounding.** `space_outline_polygon` validates and
-  repairs (`buffer(0)`) *before* returning, so a polygon can pass that check,
-  then have rounding collapse or cross two close vertices into a
-  self-intersecting ring on the way to disk — the run log says "100% valid"
-  while the CSV carries an invalid geometry. Rare (1 of ~214,000 rows checked
-  across the public and private datasets) but real, found on first contact with
-  production data rather than any committed fixture. See #43 for the
-  reproduction and candidate fixes.
+- **WKT is written through `wkt_for_output` (`formatters.py`), not bare `to_wkt`**
+  (#43, fixed). `to_wkt` rounds to 6 decimals as it serialises, and that used to happen
+  *after* every validity check in the pipeline: `space_outline_polygon` validates and
+  repairs (`buffer(0)`) before returning, so a polygon could pass that check and then
+  have rounding fold its ring through itself on the way to disk — run log "100% valid",
+  invalid geometry in the CSV. Rare (1 of ~214,000 rows across the public and private
+  datasets) and found on production data, not on any fixture. `wkt_for_output` parses
+  the rounded text back and only repairs rows that rounding actually broke. **Repair the
+  whole file instead and you renumber every ring**: passing sound polygons through
+  `set_precision` turns `((0 0, 6 0, …))` into `((0 0.3, 6 0.3, …))` — geometrically
+  identical, a diff on every line of every CSV. `test_synthetic_model.py` pins exact WKT
+  strings and will catch that; `.equals()` in a test will not.
 - Output is organised per storey only; there is no per-unit/per-dwelling grouping
   (issue #27). The example is 10 apartments, so a storey file mixes 2–3 of them. The
   dwelling is in `IfcSpace.Name` as `<dwelling>.<room>` (`7.06`), with `A0`–`A3` as
