@@ -31,8 +31,9 @@ Research tool; outputs feed downstream ML / analysis work and a planned publicat
   PR and on pushes to `main`, matrixed over Python 3.9 and 3.13 (deliberately different
   `ifcopenshell` versions — 3.9 pins 0.8.4.post1, the last release supporting it).
   `tests/` holds 15 files that collect to ~270 tests, driven by `pytest.ini`; run them
-  with `pytest` from the repo root (252 passed / 19 skipped / 2 xfailed in ~95 s on a
-  machine without the private models). Markers: `example` (committed public model),
+  with `pytest` from the repo root — 240 passed / 10 skipped / 21 deselected / 2 xfailed
+  in ~56 s under `-m "not private"`, which is what CI runs, and 252 passed / 19 skipped
+  in ~95 s on a machine that has the KAAN models. Markers: `example` (committed public model),
   `open_model` (committed open-access IFC4 set), `synthetic` (the generated IFC4
   fixture), `private` (gitignored KAAN models, auto-skips), `slow` (full run over a
   large model). `tests/conftest.py` puts `src/ifc2plan` on `sys.path` so tests
