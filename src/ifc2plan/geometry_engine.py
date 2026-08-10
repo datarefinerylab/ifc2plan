@@ -423,6 +423,99 @@ def _report(message: str):
         print(message, flush=True)
 
 
+# How many elements the unit probe will sample, and how many usable readings it
+# needs. Sampling is only ever a handful of create_shape calls per file, and only
+# on models that do not declare metres.
+_UNIT_PROBE_SAMPLES = 5
+_UNIT_PROBE_SCAN_LIMIT = 400
+# Elements far enough from the origin for their placement to dominate the local
+# geometry offset, in model units. Below this the ratio is mostly noise.
+_UNIT_PROBE_MIN_OFFSET = 1.0
+
+
+def mesh_unit_correction(ifc_file, settings=None) -> float:
+    """
+    Factor that turns this file's `create_shape` vertices into metres (#48).
+
+    `create_shape` is documented as returning metres and usually does, by
+    resolving the length unit off the file. It can silently fail to: a file
+    carrying a second `IfcContext` (an `IfcProjectLibrary` beside the
+    `IfcProject`) resolves no unit and the kernel hands back raw file units. The
+    output is then self-consistent and wrong by the unit scale - right
+    proportions, right angles, coordinates a thousand times too large - with
+    nothing in the run log to show for it.
+
+    Nothing in the API reports which happened: `LENGTH_UNIT` in the settings is
+    inert (the kernel overwrites it from the file and never writes back what it
+    resolved), so this measures the kernel instead of trusting or second-guessing
+    it. For a few elements it compares the mesh the kernel returns against the
+    element's world placement computed independently from raw STEP data by
+    `ifcopenshell.util.placement`, which applies no unit conversion of its own.
+    The ratio between them is the scale the kernel applied.
+
+    That ratio is noisy - the mesh centroid sits somewhere inside the element,
+    not at its placement origin - but it does not need to be precise. There are
+    only two possible answers, the declared unit scale and 1.0, and on any file
+    where they differ they differ by orders of magnitude. The median reading is
+    matched to the nearer of the two in log space, which a factor-of-two error
+    cannot flip.
+
+    Returns 1.0 - meaning "the kernel already did it" - for models declaring
+    metres (where the two candidates coincide and there is nothing to tell
+    apart), and for models where no element yields a usable reading. That is the
+    behaviour the pipeline had before this existed, so an unprobeable file is no
+    worse off than it was.
+    """
+    import ifcopenshell.geom
+    import ifcopenshell.util.placement
+    import ifcopenshell.util.unit
+
+    unit_scale = ifcopenshell.util.unit.calculate_unit_scale(ifc_file)
+    if np.isclose(unit_scale, 1.0):
+        return 1.0
+
+    if settings is None:
+        settings = ifcopenshell.geom.settings()
+        settings.set(settings.USE_WORLD_COORDS, True)
+        settings.set(settings.WELD_VERTICES, True)
+
+    ratios = []
+    for index, element in enumerate(ifc_file.by_type("IfcProduct")):
+        if index >= _UNIT_PROBE_SCAN_LIMIT or len(ratios) >= _UNIT_PROBE_SAMPLES:
+            break
+        if not getattr(element, "Representation", None) or not element.ObjectPlacement:
+            continue
+        try:
+            placement = ifcopenshell.util.placement.get_local_placement(
+                element.ObjectPlacement)
+            offset = float(np.linalg.norm(placement[:3, 3]))
+            if offset < _UNIT_PROBE_MIN_OFFSET:
+                # At or near the world origin the ratio carries no information.
+                continue
+            # Held in a name: the shape owns the buffer its verts point into,
+            # and reading them off a temporary gives an empty array.
+            shape = ifcopenshell.geom.create_shape(settings, element)
+            vertices = np.array(shape.geometry.verts).reshape(-1, 3)
+            if not len(vertices):
+                continue
+            ratios.append(float(np.linalg.norm(vertices.mean(axis=0))) / offset)
+        except Exception:
+            # A element that will not convert is one this run drops anyway; it
+            # is not the probe's job to report it.
+            continue
+
+    usable = [r for r in ratios if r > 0]
+    if not usable:
+        return 1.0
+
+    measured = float(np.median(usable))
+    converted = abs(np.log(measured / unit_scale))   # kernel applied unit_scale
+    unconverted = abs(np.log(measured / 1.0))        # kernel applied nothing
+    if unconverted < converted:
+        return unit_scale
+    return 1.0
+
+
 class IFCGeometryProcessor:
     """Processor for IFC geometry using the new engine"""
 
@@ -432,6 +525,9 @@ class IFCGeometryProcessor:
         self.engine = engine or ShapelyTrimeshEngine()
         # Cache settings object to avoid recreating for every element
         self._settings = None
+        # Per-file, and measured once: the probe costs a handful of create_shape
+        # calls, which is nothing against a run but not nothing per element (#48).
+        self._unit_correction = {}
 
         # Diagnostics for #13. A run used to give no sign of which element it was
         # stuck on: the progress bar simply stopped advancing.
@@ -451,6 +547,24 @@ class IFCGeometryProcessor:
             self._settings.set(self._settings.USE_WORLD_COORDS, True)
             self._settings.set(self._settings.WELD_VERTICES, True)
         return self._settings
+
+    def _unit_correction_for(self, ifc_file) -> float:
+        """
+        The file's mesh unit correction, measured once and remembered.
+
+        Keyed by identity rather than by path because a processor is handed the
+        opened model, and a run only ever holds one open at a time.
+        """
+        key = id(ifc_file)
+        if key not in self._unit_correction:
+            correction = mesh_unit_correction(ifc_file, self._get_settings())
+            self._unit_correction[key] = correction
+            if correction != 1.0:
+                _report(
+                    f"   ⚠️  create_shape returned unconverted geometry for this file; "
+                    f"scaling meshes by {correction:g} to reach metres (#48)"
+                )
+        return self._unit_correction[key]
 
     def process_ifc_element(self, ifc_element, ifc_file) -> Optional[trimesh.Trimesh]:
         """Convert IFC element to trimesh geometry"""
@@ -502,6 +616,15 @@ class IFCGeometryProcessor:
             # Reshape vertices (they come as flat array)
             vertices = np.array(vertices).reshape(-1, 3)
             faces = np.array(faces).reshape(-1, 3)
+
+            # Usually 1.0 and a no-op. On a file whose units create_shape failed
+            # to resolve, this is what keeps the mesh in metres (#48). Applied
+            # here rather than to the finished mesh because the transformation
+            # below is identity under USE_WORLD_COORDS - the placement is already
+            # baked into these vertices, so scaling them scales all of it.
+            correction = self._unit_correction_for(ifc_file)
+            if correction != 1.0:
+                vertices = vertices * correction
 
             # process=False is load-bearing, not an optimisation. Trimesh's default
             # processing welds vertices that sit at the same point, and in an IFC

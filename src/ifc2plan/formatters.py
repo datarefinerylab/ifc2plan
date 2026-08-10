@@ -4,9 +4,15 @@ from typing import List, Tuple
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 from shapely.geometry import Polygon, MultiPolygon
-from shapely import to_wkt
+from shapely import to_wkt, from_wkt, set_precision
 
 from geometry_engine import create_geometry_engine
+
+# WKT is serialised at 6 decimal places - to_wkt's default, and micron
+# resolution on a model in metres. Both halves of #43 hang off this one number,
+# so it is written once and the grid is derived from it.
+WKT_DECIMALS = 6
+WKT_GRID = 10 ** -WKT_DECIMALS
 
 
 class Formatter:
@@ -578,6 +584,40 @@ class FloorPlanImageFormatter(Formatter):
                     fontsize=12, fontweight='bold', ha='center')
 
 
+def wkt_for_output(poly):
+    """
+    Serialise a polygon to WKT, checking the text we are about to write (#43).
+
+    `to_wkt` rounds coordinates to WKT_DECIMALS as it writes. That rounding used
+    to happen after every validity check in the pipeline, on a geometry nothing
+    had looked at: a polygon with detail finer than the grid could pass
+    `space_outline_polygon`'s is_valid check, then have rounding fold its ring
+    through itself on the way to disk. The run log said "100% valid" and the CSV
+    held a self-intersecting polygon - 1 row in ~214,000 on real client data.
+
+    So the rounded text is parsed back and checked here, and only a polygon that
+    rounding actually breaks is repaired - with GEOS's precision reducer, which
+    fixes the topology it disturbs instead of emitting the damage. Rewriting
+    every row through the reducer would work too, but it renumbers rings that
+    were fine (a wall at `((0 0, 6 0, ...))` comes back as `((0 0.3, 6 0.3,
+    ...))`), and churning 200,000 correct rows to fix one is not a trade this
+    output should make: consumers diff these files.
+
+    A polygon the reducer empties is below output resolution entirely. Its
+    original rounding is kept rather than dropping the row, since losing
+    geometry outright is worse than writing a degenerate ring downstream can
+    still see.
+    """
+    wkt = to_wkt(poly, rounding_precision=WKT_DECIMALS)
+    if from_wkt(wkt).is_valid:
+        return wkt
+
+    snapped = set_precision(poly, grid_size=WKT_GRID)
+    if snapped.is_empty or not snapped.is_valid:
+        return wkt
+    return to_wkt(snapped, rounding_precision=WKT_DECIMALS)
+
+
 class FloorWKTFormatter(Formatter):
     """Export floor plans as WKT (Well-Known Text) CSV files"""
 
@@ -597,7 +637,7 @@ class FloorWKTFormatter(Formatter):
             if poly is None or poly.is_empty:
                 continue
 
-            wkt = to_wkt(poly)
+            wkt = wkt_for_output(poly)
             data["geometry"].append(wkt)
             data["type"].append(elem_type)
             data["name"].append(elem_name)

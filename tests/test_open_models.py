@@ -29,6 +29,7 @@ EXPECTED_OPEN_MODELS = {
     "AC-20-Smiley-West-10-Bldg.ifc",
     "PCERT-Building-Architecture-IFC4.ifc",
     "PCERT-Building-Architecture-IFC4X3.ifc",
+    "wall-with-opening-and-window.ifc",
 }
 
 
