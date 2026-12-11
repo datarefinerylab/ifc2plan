@@ -179,6 +179,8 @@ output-*
 *.ifczip
 *.ifcxml
 examples/data/private/
+# Archives the private models arrive in (e.g. a Google Drive download).
+*.zip
 
 # ...and the open-access IFC4 models are the deliberate exception to the rule
 # above. They are licence-checked and redistributable (docs/test-models.md), and

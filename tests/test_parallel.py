@@ -86,18 +86,26 @@ class TestWorkerOpensModelOnce:
         assert returned_id == element_id
         assert mesh is not None, "a wall with a representation should produce a mesh"
 
-        slow, face_skipped, failed = diagnostics
-        assert slow == [] and face_skipped == [] and failed == [], (
-            "an ordinary wall is neither slow, oversized, nor a failed conversion"
+        slow, failed = diagnostics
+        assert slow == [] and failed == [], (
+            "an ordinary wall is neither slow nor a failed conversion"
         )
 
 
 class TestWorkerCount:
-    def test_at_least_one_worker(self, tmp_path):
+    def test_at_least_one_worker(self, tmp_path, monkeypatch):
         """A model larger than the whole memory budget must not yield 0 workers."""
         huge = tmp_path / "huge.ifc"
         huge.write_bytes(b"x")
-        os.truncate(huge, 500 * 1024 ** 3)  # sparse; never read
+        # Fake the size rather than truncating a real file to 500 GiB: that is
+        # sparse on Linux but fully allocated on NTFS, and it filled a Windows disk.
+        real_getsize = os.path.getsize
+        monkeypatch.setattr(
+            ifc_processor.os.path, "getsize",
+            lambda p: 500 * 1024 ** 3 if str(p) == str(huge) else real_getsize(p))
+        # A known budget, far below the model's footprint. The real one is None
+        # wherever it cannot be read (Windows), which returns all cores instead.
+        monkeypatch.setattr(ifc_processor, "_memory_budget_bytes", lambda: 16 * 1024 ** 3)
 
         assert _worker_count(str(huge)) == 1
 
@@ -118,7 +126,7 @@ class TestWorkerCount:
         budget = _memory_budget_bytes()
         if budget is None:
             pytest.skip("cannot determine physical memory on this platform")
-        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        total = ifc_processor._physical_memory_bytes()
         assert 0 < budget < total
 
 

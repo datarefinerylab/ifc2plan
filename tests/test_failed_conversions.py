@@ -172,10 +172,10 @@ class TestWorkerContract:
     never reaches the summary. This pins the tuple's shape.
     """
 
-    def test_worker_ships_three_diagnostic_lists(self, monkeypatch):
+    def test_worker_ships_two_diagnostic_lists(self, monkeypatch):
         import ifc_processor
 
-        processor = IFCGeometryProcessor()
+        processor = IFCGeometryProcessor(unit_correction=1.0)
         monkeypatch.setattr(processor, "_convert", lambda *a, **k: "mesh")
 
         element = FakeElement("Body", element_id=99)
@@ -191,7 +191,7 @@ class TestWorkerContract:
 
         assert element_id == 99
         assert mesh == "mesh"
-        assert len(diagnostics) == 3, (
+        assert len(diagnostics) == 2, (
             "a fourth diagnostic list was added without being shipped back, "
             "or failures were dropped from the tuple"
         )
@@ -199,7 +199,7 @@ class TestWorkerContract:
     def test_worker_ships_the_failure_itself(self, monkeypatch):
         import ifc_processor
 
-        processor = IFCGeometryProcessor()
+        processor = IFCGeometryProcessor(unit_correction=1.0)
         monkeypatch.setattr(processor, "_get_settings", lambda: (_ for _ in ()).throw(BOOM))
 
         element = FakeElement("Axis", element_id=1001928, name="dakopstand")
@@ -211,7 +211,7 @@ class TestWorkerContract:
         monkeypatch.setattr(ifc_processor, "_worker_model", FakeModel())
         monkeypatch.setattr(ifc_processor, "_worker_processor", processor)
 
-        _, mesh, (_slow, _skipped, failed) = ifc_processor._process_element_worker(1001928)
+        _, mesh, (_slow, failed) = ifc_processor._process_element_worker(1001928)
 
         assert mesh is None
         assert len(failed) == 1
@@ -237,7 +237,7 @@ class TestAgainstTheCommittedModel:
 
     def test_such_a_wall_fails_and_is_named(self, example_ifc):
         """End to end through the real converter, no monkeypatching."""
-        processor = IFCGeometryProcessor()
+        processor = IFCGeometryProcessor(unit_correction=1.0)
         wall = example_ifc.by_id(1001928)
 
         assert processor.process_ifc_element(wall, example_ifc) is None
@@ -253,7 +253,7 @@ class TestAgainstTheCommittedModel:
         The guard against 'diagnose everything as a missing Body': a normal wall
         on the same model must still produce a mesh and record nothing.
         """
-        processor = IFCGeometryProcessor()
+        processor = IFCGeometryProcessor(unit_correction=1.0)
         walls = [w for w in example_ifc.by_type("IfcWall")
                  if "Body" in representation_identifiers(w)]
 

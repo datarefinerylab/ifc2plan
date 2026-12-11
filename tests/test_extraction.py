@@ -10,10 +10,10 @@ kept them meaningful while output ordering was still unstable (#9). Now that it
 is stable, `test_output_is_reproducible` asserts byte-equality directly.
 """
 
-import subprocess
-import sys
 
 import pytest
+
+from cli_runner import run_cli
 
 import ifc_processor
 from ifc_processor import (
@@ -138,10 +138,7 @@ def test_blank_exception_message_is_reported_not_raised(monkeypatch):
 # ── end-to-end ───────────────────────────────────────────────────────────────
 
 def _run_cli(model, outdir, *extra):
-    src = str(ifc_processor.__file__).rsplit("/", 1)[0]
-    cmd = [sys.executable, "extract_floor_plans.py", str(model),
-           "--formatter", "wkt", "--output", str(outdir), *extra]
-    return subprocess.run(cmd, cwd=src, capture_output=True, text=True)
+    return run_cli(model, "--formatter", "wkt", "--output", outdir, *extra)
 
 
 @pytest.mark.example

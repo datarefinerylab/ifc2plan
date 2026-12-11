@@ -125,7 +125,7 @@ metres. Deliberately shaped to reach what nothing else committed does:
 
 | what | why it is there |
 |---|---|
-| `IfcPolygonalFaceSet`, one wall subdivided to **3,456 faces** | the branch no open model reaches; the gap to the 6-face walls gives `--max-faces` an unambiguous threshold to sit in |
+| `IfcPolygonalFaceSet`, one wall subdivided to **3,456 faces** | the branch no open model reaches; the gap to the 6-face walls makes face counts unambiguous to assert on |
 | `IfcMappedItem` wrapping a **tessellation** | every mapped item in the five open models wraps an extruded solid, so `count_items` recursing into a tessellation was stub-only |
 | two storeys, 0.0 m and 3.0 m | section-height selection has a choice to make |
 | `IfcSpace`s carrying **only** a `FootPrint` curve | the shape 94 of Schependomlaan's 100 spaces have (#4) — giving them a `Body` would misrepresent real data |

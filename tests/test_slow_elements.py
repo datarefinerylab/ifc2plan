@@ -1,5 +1,5 @@
 """
-Tests for the slow-element diagnostics and the opt-in face ceiling (#13).
+Tests for the slow-element diagnostics (#13).
 
 The bug: a handful of elements with very large tessellations dominated a whole
 run and nothing said so. On one storey of spot-a2, four elements out of 669 were
@@ -194,23 +194,6 @@ class TestBrepFaceCount:
             "a whole body type is probably going uncounted again"
         )
 
-    @pytest.mark.example
-    def test_the_ceiling_actually_skips_on_this_model(self, example_ifc):
-        """
-        End to end: --max-faces must be able to skip something on the committed
-        model. Before the fix no threshold could - 12000, the value used to
-        verify #13 against spot-a2, skipped 0 of 3752 here.
-        """
-        stair = example_ifc.by_id(563782)
-        faces = representation_face_count(stair)
-        assert faces > 0, "this stair's body is an IfcFacetedBrep and counted 0 before"
-
-        processor = IFCGeometryProcessor(max_faces=faces - 1)
-
-        assert processor.process_ifc_element(stair, example_ifc) is None
-        assert len(processor.skipped_elements) == 1
-        assert processor.skipped_elements[0][0] == faces
-
 
 class TestSlowElementReporting:
     def _processor_over_threshold(self, monkeypatch, delay, threshold):
@@ -267,54 +250,6 @@ class TestSlowElementReporting:
     def test_default_threshold_ignores_ordinary_elements(self):
         """Ordinary elements convert in well under 0.2 s; the default must not fire."""
         assert SLOW_ELEMENT_SECONDS >= 1.0
-
-
-class TestFaceCeiling:
-    def test_off_by_default(self, monkeypatch):
-        """The ceiling drops geometry, so it must never apply unasked."""
-        processor = IFCGeometryProcessor()
-        monkeypatch.setattr(processor, "_convert", lambda *a, **k: "mesh")
-        el = FakeElement([FakeItem("IfcPolygonalFaceSet", Faces=range(10 ** 6))])
-
-        assert processor.process_ifc_element(el, None) == "mesh"
-        assert processor.skipped_elements == []
-
-    def test_element_over_ceiling_is_skipped(self, monkeypatch):
-        processor = IFCGeometryProcessor(max_faces=12000)
-        monkeypatch.setattr(processor, "_convert",
-                            lambda *a, **k: pytest.fail("must not convert"))
-        el = FakeElement([FakeItem("IfcPolygonalFaceSet", Faces=range(15736))])
-
-        assert processor.process_ifc_element(el, None) is None
-        assert processor.skipped_elements == [
-            (15736, processor.skipped_elements[0][1])
-        ]
-
-    def test_element_under_ceiling_is_converted(self, monkeypatch):
-        processor = IFCGeometryProcessor(max_faces=12000)
-        monkeypatch.setattr(processor, "_convert", lambda *a, **k: "mesh")
-        el = FakeElement([FakeItem("IfcPolygonalFaceSet", Faces=range(2343))])
-
-        assert processor.process_ifc_element(el, None) == "mesh"
-        assert processor.skipped_elements == []
-
-    def test_boundary_is_inclusive_of_the_limit(self, monkeypatch):
-        """`--max-faces N` keeps an element with exactly N faces."""
-        processor = IFCGeometryProcessor(max_faces=1000)
-        monkeypatch.setattr(processor, "_convert", lambda *a, **k: "mesh")
-        el = FakeElement([FakeItem("IfcPolygonalFaceSet", Faces=range(1000))])
-
-        assert processor.process_ifc_element(el, None) == "mesh"
-
-    def test_skipped_element_is_not_also_timed(self, monkeypatch):
-        """A skip is instant; it must not appear in the slow list as well."""
-        processor = IFCGeometryProcessor(max_faces=10, slow_seconds=0.0)
-        el = FakeElement([FakeItem("IfcPolygonalFaceSet", Faces=range(100))])
-
-        processor.process_ifc_element(el, None)
-
-        assert processor.slow_elements == []
-        assert len(processor.skipped_elements) == 1
 
 
 @pytest.mark.example

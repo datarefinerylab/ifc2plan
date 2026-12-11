@@ -12,7 +12,9 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: ubuntu-latest moved to 26.04, for which
+    # setup-python has no 3.9 build, so the 3.9 leg could not even start.
+    runs-on: ubuntu-24.04
 
     # The suite runs in ~20s locally. Anything approaching this limit means
     # something is wedged, not slow - see #13 for how long that can go unnoticed.

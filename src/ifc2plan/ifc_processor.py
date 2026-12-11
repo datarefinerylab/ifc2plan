@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import time
 
 import ifcopenshell
 import ifcopenshell.geom
@@ -16,10 +17,9 @@ from shapely.ops import polygonize, unary_union
 import shapely.affinity
 from tqdm import tqdm
 from multiprocessing import Pool, cpu_count
-from functools import partial
 
 from geometry_engine import IFCGeometryProcessor, SLOW_ELEMENT_SECONDS, mesh_unit_correction
-from collections import Counter, defaultdict
+from collections import Counter
 
 
 # ── Room Type Cleaning Rules ─────────────────────────────────────────────────
@@ -320,6 +320,169 @@ def space_filter():
         return el.is_a("IfcSpace") and el.Representation is not None
 
     return fn
+
+
+def _name_haystacks(element):
+    """Lower-cased Name and ObjectType of an element, whichever are set."""
+    return [str(value).lower()
+            for value in (getattr(element, "Name", None),
+                          getattr(element, "ObjectType", None))
+            if value]
+
+
+class ElementSelectionError(ValueError):
+    """
+    A --filter, --exclude-types or --exclude-names value that cannot be honoured:
+    an expression that does not parse, one that matches nothing, or a class name
+    the model's schema does not have. Its own class so the CLI can exit non-zero.
+    """
+
+
+class ElementSelection:
+    """
+    What --filter, --exclude-types and --exclude-names do to a run.
+
+    Built once per model, because the filter expression is evaluated over the whole
+    model and the result is a set of ids to intersect with each storey. Applied per
+    storey through select(), which also reports what was removed - a filter that
+    silently removes nothing is indistinguishable from one that worked.
+    """
+
+    def __init__(self, filter_expr=None, allowed_ids=None, types=(), names=(),
+                 matched_in_model=None):
+        self.filter_expr = filter_expr
+        self.allowed_ids = allowed_ids      # None means no --filter was given
+        self.types = list(types)            # canonical IFC class names
+        self.names = list(names)            # lower-cased substrings
+        self.matched_in_model = matched_in_model or {}
+
+    @property
+    def has_exclusions(self):
+        return bool(self.types or self.names)
+
+    @staticmethod
+    def name_label(text):
+        return f"name~{text!r}"
+
+    def excluded_by(self, element):
+        """The label of the first exclusion term matching this element, or None."""
+        if self.names:
+            haystacks = _name_haystacks(element)
+            for text in self.names:
+                if any(text in haystack for haystack in haystacks):
+                    return self.name_label(text)
+        for ifc_class in self.types:
+            if element.is_a(ifc_class):
+                return ifc_class
+        return None
+
+    def unmatched_terms(self):
+        """Exclusion terms that matched no element anywhere in the model."""
+        return [label for label, count in self.matched_in_model.items() if count == 0]
+
+    def warn_unmatched(self):
+        for label in self.unmatched_terms():
+            flag = "--exclude-names" if label.startswith("name~") else "--exclude-types"
+            print(f"  \u26a0\ufe0f  {flag} term {label} matches no element in the model - "
+                  f"nothing was excluded by it")
+
+    def select(self, elements, base_fn=None):
+        """
+        The elements that survive base_fn, --filter and the exclusions, in order.
+
+        One predicate for all of them, so a caller does not stack three passes. The
+        exclusion counts only cover elements the other two would have kept, so they
+        are the number actually removed by these options.
+        """
+        kept = []
+        excluded = Counter()
+        filtered_out = 0
+        for element in elements:
+            if base_fn is not None and not base_fn(element):
+                continue
+            if self.allowed_ids is not None and element.id() not in self.allowed_ids:
+                filtered_out += 1
+                continue
+            label = self.excluded_by(element)
+            if label is not None:
+                excluded[label] += 1
+                continue
+            kept.append(element)
+
+        if self.allowed_ids is not None:
+            print(f"  --filter removed {filtered_out} element(s) from this storey")
+        if self.has_exclusions:
+            total = sum(excluded.values())
+            detail = ", ".join(f"{n} {label}" for label, n in excluded.most_common())
+            print(f"  excluded {total} element(s)" + (f": {detail}" if detail else ""))
+        return kept
+
+
+def build_element_selection(model, filter_expr=None, exclude_types=None, exclude_names=None):
+    """
+    Validate the three options against the model and evaluate --filter once.
+
+    Raises ElementSelectionError, with one line naming the offending value, for an
+    expression that does not parse, an expression matching no element, or an
+    --exclude-types name the model's schema does not define.
+    """
+    allowed_ids = None
+    if filter_expr:
+        from ifcopenshell.util.selector import filter_elements
+        try:
+            matched = filter_elements(model, filter_expr)
+        except Exception as exc:
+            reason = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+            raise ElementSelectionError(
+                f"Invalid --filter expression {filter_expr!r}: {reason}") from exc
+        allowed_ids = {el.id() for el in matched if hasattr(el, "id")}
+        if not allowed_ids:
+            raise ElementSelectionError(
+                f"--filter {filter_expr!r} matches no elements in this model")
+        print(f"  --filter {filter_expr!r}: {len(allowed_ids)} element(s) in the model match")
+
+    types = []
+    if exclude_types:
+        schema_name = getattr(model, "schema_identifier", None) or model.schema
+        schema = ifcopenshell.ifcopenshell_wrapper.schema_by_name(schema_name)
+        unknown = []
+        for requested in exclude_types:
+            try:
+                declaration = schema.declaration_by_name(requested)
+            except RuntimeError:
+                declaration = None
+            if declaration is None or not hasattr(declaration, "supertype"):
+                unknown.append(requested)
+            elif declaration.name() not in types:
+                types.append(declaration.name())
+        if unknown:
+            raise ElementSelectionError(
+                f"Unknown IFC class in --exclude-types: {', '.join(unknown)} "
+                f"(not an entity in schema {model.schema})")
+
+    names = []
+    for text in exclude_names or []:
+        if text and text.lower() not in names:
+            names.append(text.lower())
+
+    selection = ElementSelection(filter_expr, allowed_ids, types, names)
+
+    # One pass over the model, so a term that matches nothing can be reported.
+    if types or names:
+        labels = [selection.name_label(text) for text in names] + types
+        selection.matched_in_model = {label: 0 for label in labels}
+        for element in model.by_type("IfcProduct"):
+            if names:
+                haystacks = _name_haystacks(element)
+                for text in names:
+                    if any(text in haystack for haystack in haystacks):
+                        selection.matched_in_model[selection.name_label(text)] += 1
+            for ifc_class in types:
+                if element.is_a(ifc_class):
+                    selection.matched_in_model[ifc_class] += 1
+        selection.warn_unmatched()
+
+    return selection
 
 
 def get_room_type_from_space(space, naming_conversion=None):
@@ -736,11 +899,16 @@ _worker_model = None
 _worker_processor = None
 
 
-def _init_worker(ifc_path, slow_seconds=SLOW_ELEMENT_SECONDS, max_faces=None):
-    """Pool initializer: open the model once per worker process."""
+def _init_worker(ifc_path, slow_seconds=SLOW_ELEMENT_SECONDS, unit_correction=None):
+    """Pool initializer: open the model once per worker process.
+
+    `unit_correction` is the run's single measurement of the file, so a worker
+    never repeats the probe (which costs seconds on a large model).
+    """
     global _worker_model, _worker_processor
     _worker_model = ifcopenshell.open(ifc_path)
-    _worker_processor = IFCGeometryProcessor(slow_seconds=slow_seconds, max_faces=max_faces)
+    _worker_processor = IFCGeometryProcessor(
+        slow_seconds=slow_seconds, unit_correction=unit_correction)
 
 
 def _process_element_worker(element_id):
@@ -759,13 +927,11 @@ def _process_element_worker(element_id):
     element = _worker_model.by_id(element_id)
 
     del _worker_processor.slow_elements[:]
-    del _worker_processor.skipped_elements[:]
     del _worker_processor.failed_elements[:]
 
     mesh = _worker_processor.process_ifc_element(element, _worker_model)
 
     diagnostics = (list(_worker_processor.slow_elements),
-                   list(_worker_processor.skipped_elements),
                    list(_worker_processor.failed_elements))
 
     return element_id, mesh, diagnostics
@@ -798,47 +964,92 @@ def _memory_budget_bytes():
     Half of physical memory: the parent process is holding its own copy of the
     model at the same time, and the OS needs room to not swap.
     """
+    total = _physical_memory_bytes()
+    return total // 2 if total else None
+
+
+def _physical_memory_bytes():
+    """Physical RAM in bytes, or None if neither platform route works.
+
+    os.sysconf does not exist on Windows, which used to make the budget None and
+    so give every core to a model that cannot afford them.
+    """
     try:
-        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     except (ValueError, OSError, AttributeError):
-        return None
-    return total // 2
+        pass
+
+    try:
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = MEMORYSTATUSEX()
+        status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.ullTotalPhys)
+    except (AttributeError, OSError, ImportError):
+        # No windll (not Windows) or the call is unavailable: no figure.
+        pass
+    return None
 
 
-def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, max_elements=None,
-                            parallel=False, slow_seconds=SLOW_ELEMENT_SECONDS, max_faces=None):
+def measure_unit_correction(model):
+    """
+    The run's mesh unit correction (#48), measured once and timed in the open.
+
+    The probe is a handful of create_shape calls - ~16 s on a 123 MB model - so it
+    is done here, once per run, outside any element's timing, and the value is
+    handed to every processor. It used to run inside the first element each
+    processor converted, which made that element look slow.
+    """
+    started = time.perf_counter()
+    correction = mesh_unit_correction(model)
+    elapsed = time.perf_counter() - started
+    note = ("kernel already converts to metres" if correction == 1.0
+            else f"kernel returned unconverted geometry, scaling by {correction:g}")
+    print(f"Unit check: {note} ({elapsed:.1f}s)")
+    return correction
+
+
+def get_elements_and_shapes(model, ifc_path, filter_fn=None,
+                            parallel=False, slow_seconds=SLOW_ELEMENT_SECONDS,
+                            unit_correction=None):
     """
     Extract elements and their geometries from IFC model with optional parallel processing.
 
     Args:
         model: IFC model
         ifc_path: Path to IFC file (needed for parallel processing)
-        filter_fn: Function to filter elements
-        filter_expr: IFC filter expression
-        max_elements: Maximum number of elements to process (for testing)
+        filter_fn: Function to filter elements (--filter and the exclusions are
+            applied by the caller, through ElementSelection)
         parallel: Use parallel processing (default: False - sequential is faster for most cases)
         slow_seconds: Name any element taking longer than this to convert
-        max_faces: Skip elements whose representation declares more faces than
-            this. Off by default - it drops geometry, so it is opt-in only.
+        unit_correction: The run's measured unit correction. Measured here, once,
+            if the caller has not already done so.
 
     Returns:
         Tuple of (elements, meshes)
     """
-    # Get elements to process
-    if filter_expr and hasattr(model, 'by_type'):
-        from ifcopenshell.util.selector import filter_elements
-        elements = filter_elements(model, filter_expr)
-    else:
-        elements = model.by_type("IfcProduct")
+    elements = model.by_type("IfcProduct")
 
     # Filter elements
     if filter_fn:
         elements = [el for el in elements if filter_fn(el)]
 
-    # Limit elements for testing
-    if max_elements and len(elements) > max_elements:
-        print(f"📄 Limiting to first {max_elements} elements for testing")
-        elements = elements[:max_elements]
+    if unit_correction is None:
+        unit_correction = measure_unit_correction(model)
 
     print(f"📄 Processing {len(elements)} filtered elements...")
 
@@ -850,7 +1061,6 @@ def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, m
 
     # Diagnostics for #13 and #26, gathered from whichever path runs below.
     slow_elements = []
-    face_skipped = []
     failed_elements = []
 
     if parallel and len(elements) > 10:  # Only use parallel for larger sets
@@ -865,7 +1075,7 @@ def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, m
 
         # Process in parallel
         with Pool(workers, initializer=_init_worker,
-                  initargs=(str(ifc_path), slow_seconds, max_faces)) as pool:
+                  initargs=(str(ifc_path), slow_seconds, unit_correction)) as pool:
             results = list(progress(
                 pool.imap(_process_element_worker, element_ids),
                 desc="Converting elements",
@@ -875,16 +1085,9 @@ def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, m
         # Collect results
         element_id_to_mesh = {el_id: mesh for el_id, mesh, _ in results}
 
-        # Which elements the face ceiling refused, so they are not also counted as
-        # failures below (#36). The worker's own diagnostics are the authority -
-        # a refusal and a failure both come back as a bare None.
-        ceiling_skipped = set()
-        for el_id, _, (slow, skipped, failed) in results:
+        for _, _, (slow, failed) in results:
             slow_elements.extend(slow)
-            face_skipped.extend(skipped)
             failed_elements.extend(failed)
-            if skipped:
-                ceiling_skipped.add(el_id)
 
         for element in elements:
             if element.Representation is None:
@@ -893,13 +1096,13 @@ def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, m
             if mesh is not None:
                 valid_elements.append(element)
                 meshes.append(mesh)
-            elif element.id() not in ceiling_skipped:
+            else:
                 failed_count += 1
     else:
         # Sequential processing (for small sets or when parallel is disabled)
-        processor = IFCGeometryProcessor(slow_seconds=slow_seconds, max_faces=max_faces)
+        processor = IFCGeometryProcessor(slow_seconds=slow_seconds,
+                                         unit_correction=unit_correction)
         slow_elements = processor.slow_elements
-        face_skipped = processor.skipped_elements
         failed_elements = processor.failed_elements
 
         progress_bar = progress(elements, desc="Converting elements")
@@ -909,17 +1112,11 @@ def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, m
                 skipped_count += 1
                 continue
 
-            # process_ifc_element returns None for two unrelated outcomes: an
-            # element the face ceiling refused, and one whose conversion threw.
-            # Counting both as failures reported a 585-element --max-faces skip
-            # as an 83% failure rate (#36). The processor already recorded which
-            # it was, so ask it rather than guess.
-            refused_before = len(processor.skipped_elements)
             mesh = processor.process_ifc_element(element, model)
             if mesh is not None:
                 valid_elements.append(element)
                 meshes.append(mesh)
-            elif len(processor.skipped_elements) == refused_before:
+            else:
                 failed_count += 1
 
             # Update progress bar
@@ -944,11 +1141,6 @@ def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, m
     print(f"   ✅ Valid geometries: {len(valid_elements)} ({pct(len(valid_elements))})")
     print(f"   ❌ Failed conversions: {failed_count} ({pct(failed_count)})")
     print(f"   ⭐️ Skipped (no representation): {skipped_count} ({pct(skipped_count)})")
-
-    if face_skipped:
-        total_faces = sum(faces for faces, _ in face_skipped)
-        print(f"   ⏭  Skipped (over --max-faces): {len(face_skipped)} "
-              f"({pct(len(face_skipped))}, {total_faces:,} faces not converted)")
 
     # The point of #26: a count on its own is not a diagnosis. Failures group
     # tightly by reason - 64 of matchbox's 64 are the same one - so the reasons
@@ -1032,6 +1224,72 @@ def best_covering_height(spans):
     return best_height, best_count
 
 
+def is_door_or_window(element):
+    return element.is_a("IfcDoor") or element.is_a("IfcWindow")
+
+
+def filled_opening(element):
+    """The IfcOpeningElement a door/window fills, or None."""
+    try:
+        for rel in (getattr(element, "FillsVoids", None) or ()):
+            opening = rel.RelatingOpeningElement
+            if opening is not None:
+                return opening
+    except (AttributeError, RuntimeError) as exc:
+        print(f"  ⚠️  Could not read the opening of {element.is_a()} "
+              f"#{element.id()}: {exc}")
+    return None
+
+
+def box_polygon(polygons):
+    """The minimum rotated rectangle around the union of polygons, or None."""
+    if not polygons:
+        return None
+    box = unary_union(polygons).minimum_rotated_rectangle
+    return box if isinstance(box, Polygon) and not box.is_empty else None
+
+
+def _cut_at(mesh, engine, height):
+    """Polygons where a mesh crosses the plane, [] if it does not reach it."""
+    if mesh is None:
+        return []
+    bounds = getattr(mesh, "bounds", None)
+    if bounds is None or not (bounds[0][2] <= height <= bounds[1][2]):
+        return []
+    return engine.intersect_with_plane(
+        mesh, plane_origin=(0, 0, height), plane_normal=(0, 0, 1))
+
+
+def opening_box_polygons(element, processor, model, height):
+    """
+    Plan geometry for a door/window drawn as a simple box (--opening-boxes).
+
+    Returns (polygons, source) with source 'opening', 'element' or None.
+    'opening': the door fills an IfcOpeningElement, whose cut at the plane is the
+    gap in the wall; the door's own (often very detailed) geometry is never
+    converted. 'element': no opening, or it does not reach the plane, so the
+    door/window itself is cut and replaced by the rectangle around the cut.
+    None: neither reaches the plane.
+    """
+    opening = filled_opening(element)
+    if opening is not None:
+        mesh = processor.process_ifc_element(opening, model)
+        cut = _cut_at(mesh, processor.engine, height)
+        if cut:
+            # An opening can be built from several solids that touch (a window
+            # in a wall of two leaves); merge them so one door is one box.
+            merged = unary_union(cut).simplify(0)
+            parts = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
+            return [part for part in parts if isinstance(part, Polygon)
+                    and not part.is_empty], "opening"
+
+    mesh = processor.process_ifc_element(element, model)
+    box = box_polygon(_cut_at(mesh, processor.engine, height))
+    if box is not None:
+        return [box], "element"
+    return [], None
+
+
 def process_storeys(context):
     """Process floor plans using IfcBuildingStorey elements - OPTIMIZED with storey filtering."""
 
@@ -1061,11 +1319,21 @@ def process_storeys(context):
         print(f"Processing {len(selected)} of {len(storeys)} storeys: "
               f"{', '.join(str(index) for index in indices)}")
 
-    processor = IFCGeometryProcessor(context['engine'])
+    # Validated and evaluated once per model, before any storey is cut.
+    selection = build_element_selection(
+        model, context.get("filter"), context.get("exclude_types"),
+        context.get("exclude_names"))
+
+    # Measured once for the whole run, here, outside any element's timing. The
+    # mesh path applies it inside the processors (handed it, never re-measuring);
+    # spaces never go through them, so they take the same value directly (#48).
+    unit_correction = measure_unit_correction(model)
+    slow_seconds = context.get("slow_seconds", SLOW_ELEMENT_SECONDS)
+    opening_boxes = context.get("opening_boxes", False)
+    processor = IFCGeometryProcessor(context['engine'], slow_seconds=slow_seconds,
+                                     unit_correction=unit_correction)
     space_settings = space_geometry_settings()
-    # Measured once for the whole run. The mesh path applies its own copy of this
-    # inside the processor; spaces never go through it, so they need it here (#48).
-    space_correction = mesh_unit_correction(model)
+    space_correction = unit_correction
 
     # Process each storey individually (OPTIMIZATION: only load elements for current storey)
     for position, (idx, storey) in enumerate(selected, start=1):
@@ -1088,10 +1356,9 @@ def process_storeys(context):
         # Get elements for THIS storey only
         storey_elements = storey_decomposition(s0)
 
-        # Filter elements by type
+        # Filter elements by type, --filter and the exclusions, as one predicate
         filter_fn = context.get("filter_fn")
-        if filter_fn:
-            storey_elements = [el for el in storey_elements if filter_fn(el)]
+        storey_elements = selection.select(storey_elements, filter_fn)
 
         print(f"Found {len(storey_elements)} elements in this storey")
 
@@ -1111,6 +1378,13 @@ def process_storeys(context):
         storey_element_ids = {el.id() for el in storey_elements
                               if not el.is_a("IfcSpace")}
 
+        # With --opening-boxes, doors and windows skip the mesh pass: each is drawn
+        # as a box after the section height is known (see opening_box_polygons).
+        box_elements = []
+        if opening_boxes:
+            box_elements = [el for el in storey_elements if is_door_or_window(el)]
+            storey_element_ids -= {el.id() for el in box_elements}
+
         # Create a filter that only includes elements from this storey
         def storey_filter(el):
             return el.id() in storey_element_ids and (not filter_fn or filter_fn(el))
@@ -1120,7 +1394,6 @@ def process_storeys(context):
                 model,
                 ifc_path,
                 filter_fn=storey_filter,
-                max_elements=context.get("max_elements"),
                 # False, matching the CLI (--parallel is store_true) and
                 # get_elements_and_shapes' own signature. A caller that builds a
                 # context without this key - a test, a notebook, a future entry
@@ -1129,8 +1402,8 @@ def process_storeys(context):
                 # own copy of the parsed model, so opting someone in by accident on
                 # a large file is how a run starts swapping.
                 parallel=context.get("parallel", False),
-                slow_seconds=context.get("slow_seconds", SLOW_ELEMENT_SECONDS),
-                max_faces=context.get("max_faces"),
+                slow_seconds=slow_seconds,
+                unit_correction=unit_correction,
             )
         else:
             # Nothing but spaces on this storey, so the mesh pass has no work to
@@ -1190,6 +1463,36 @@ def process_storeys(context):
                     get_room_name_original(element)
                 ))
 
+        # Doors and windows as boxes: from their opening where they fill one,
+        # otherwise from their own cut. Neither is allowed to fail silently.
+        box_counts = Counter()
+        for element in box_elements:
+            polygons, source = opening_box_polygons(
+                element, processor, model, section_height)
+            box_counts[source] += 1
+            if source is None:
+                missed[element.is_a()] += 1
+                continue
+            room_type = get_room_type(
+                element, naming_conversion=context.get("naming_conversion"))
+            for poly in polygons:
+                level_polygons.append((
+                    element.is_a(),
+                    element.Name or f"{element.is_a()}_{element.id()}",
+                    poly,
+                    room_type,
+                    get_room_name_original(element)
+                ))
+
+        if box_elements:
+            print(f"  Opening boxes: {len(box_elements)} door/window(s): "
+                  f"{box_counts['opening']} from their opening, "
+                  f"{box_counts['element']} from the element itself (fallback), "
+                  f"{box_counts[None]} not reaching the plane")
+            for description, reason in processor.failed_elements:
+                print(f"  ⚠️  Could not convert {description}: {reason}")
+            del processor.failed_elements[:]
+
         # Spaces, from their footprint rather than a section
         space_failures = []
         for space in storey_spaces:
@@ -1216,7 +1519,8 @@ def process_storeys(context):
         if missed:
             total_missed = sum(missed.values())
             breakdown = ", ".join(f"{n} {t}" for t, n in missed.most_common())
-            print(f"  ⚠️  {total_missed} of {len(elements)} element(s) do not reach "
+            print(f"  ⚠️  {total_missed} of {len(elements) + len(box_elements)} "
+                  f"element(s) do not reach "
                   f"the {section_height:.2f}m plane: {breakdown}")
 
         if level_polygons:
@@ -1267,11 +1571,16 @@ def process_storeys_space_only(context):
         print(f"Processing {len(selected)} of {len(storeys)} storeys: "
               f"{', '.join(str(index) for index in indices)}")
 
+    # Validated and evaluated once per model, before any storey is cut.
+    selection = build_element_selection(
+        model, context.get("filter"), context.get("exclude_types"),
+        context.get("exclude_names"))
+
     # Setup geometry settings ONCE (moved outside loop - OPTIMIZATION)
     settings = space_geometry_settings()
     # This path builds no meshes at all, so it is the only place the correction
     # can be applied for --space-only runs (#48).
-    unit_correction = mesh_unit_correction(model)
+    unit_correction = measure_unit_correction(model)
 
     for position, (idx, s0) in enumerate(selected, start=1):
         name = s0.Name or f"Level_{s0.id()}"
@@ -1282,7 +1591,7 @@ def process_storeys_space_only(context):
 
         # Get all spaces in this storey
         storey_elements = storey_decomposition(s0)
-        spaces = [el for el in storey_elements if el.is_a("IfcSpace")]
+        spaces = selection.select([el for el in storey_elements if el.is_a("IfcSpace")])
 
         print(f"  Found {len(spaces)} IfcSpace elements")
 

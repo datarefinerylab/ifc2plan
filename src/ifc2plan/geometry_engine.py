@@ -29,7 +29,9 @@ class ShapelyTrimeshEngine(GeometryEngine):
     """Geometry engine using Shapely for 2D and Trimesh for 3D operations"""
 
     def __init__(self):
-        self.tolerance = 1e-6
+        # Minimum polygon area in square metres: smaller slivers are dropped.
+        # An area, not a length.
+        self.min_area = 1e-6
         self.reset_stats()
 
     def reset_stats(self):
@@ -201,7 +203,7 @@ class ShapelyTrimeshEngine(GeometryEngine):
             return []
 
         parts = list(poly.geoms) if isinstance(poly, MultiPolygon) else [poly]
-        return [p for p in parts if isinstance(p, Polygon) and p.area > self.tolerance]
+        return [p for p in parts if isinstance(p, Polygon) and p.area > self.min_area]
 
     def _assemble_with_holes(self, rings: List[Polygon]) -> List[Polygon]:
         """
@@ -258,7 +260,7 @@ class ShapelyTrimeshEngine(GeometryEngine):
                 poly = poly.buffer(0)
             result.extend(
                 p for p in (poly.geoms if isinstance(poly, MultiPolygon) else [poly])
-                if isinstance(p, Polygon) and p.area > self.tolerance
+                if isinstance(p, Polygon) and p.area > self.min_area
             )
 
         return result
@@ -282,7 +284,7 @@ class ShapelyTrimeshEngine(GeometryEngine):
         for poly in polygons:
             if poly is None or poly.is_empty or not poly.is_valid:
                 continue
-            if poly.area <= self.tolerance:
+            if poly.area <= self.min_area:
                 continue
 
             # Mesh triangulation leaves vertices sitting exactly on the segment
@@ -521,20 +523,22 @@ class IFCGeometryProcessor:
 
     def __init__(self, engine: GeometryEngine = None,
                  slow_seconds: float = SLOW_ELEMENT_SECONDS,
-                 max_faces: Optional[int] = None):
+                 unit_correction: Optional[float] = None):
         self.engine = engine or ShapelyTrimeshEngine()
         # Cache settings object to avoid recreating for every element
         self._settings = None
-        # Per-file, and measured once: the probe costs a handful of create_shape
-        # calls, which is nothing against a run but not nothing per element (#48).
-        self._unit_correction = {}
+        # The mesh unit correction for the file (#48), measured by the caller once
+        # per run and handed in, so no processor pays for the probe - on a 123 MB
+        # model that is ~16 s, and it used to land inside the first element's
+        # timing and be reported as a slow element. None means "not measured":
+        # a caller that converts elements directly gets it measured on first use,
+        # before the element's clock starts.
+        self.unit_correction = unit_correction
 
         # Diagnostics for #13. A run used to give no sign of which element it was
         # stuck on: the progress bar simply stopped advancing.
         self.slow_seconds = slow_seconds
-        self.max_faces = max_faces
         self.slow_elements = []   # (elapsed, description) over the threshold
-        self.skipped_elements = []  # (faces, description) refused by max_faces
         # (description, reason) for #26: a failure used to leave nothing behind
         # but an increment of a counter.
         self.failed_elements = []
@@ -548,34 +552,22 @@ class IFCGeometryProcessor:
             self._settings.set(self._settings.WELD_VERTICES, True)
         return self._settings
 
-    def _unit_correction_for(self, ifc_file) -> float:
-        """
-        The file's mesh unit correction, measured once and remembered.
-
-        Keyed by identity rather than by path because a processor is handed the
-        opened model, and a run only ever holds one open at a time.
-        """
-        key = id(ifc_file)
-        if key not in self._unit_correction:
-            correction = mesh_unit_correction(ifc_file, self._get_settings())
-            self._unit_correction[key] = correction
-            if correction != 1.0:
+    def _ensure_unit_correction(self, ifc_file):
+        """Measure the correction now if nobody supplied it. Not timed per element."""
+        if self.unit_correction is None and ifc_file is not None:
+            self.unit_correction = mesh_unit_correction(ifc_file, self._get_settings())
+            if self.unit_correction != 1.0:
                 _report(
                     f"   ⚠️  create_shape returned unconverted geometry for this file; "
-                    f"scaling meshes by {correction:g} to reach metres (#48)"
+                    f"scaling meshes by {self.unit_correction:g} to reach metres (#48)"
                 )
-        return self._unit_correction[key]
 
     def process_ifc_element(self, ifc_element, ifc_file) -> Optional[trimesh.Trimesh]:
         """Convert IFC element to trimesh geometry"""
         faces = representation_face_count(ifc_element)
 
-        if self.max_faces is not None and faces > self.max_faces:
-            # Opt-in only: this drops geometry, so it is never the default.
-            description = _describe(ifc_element, faces)
-            self.skipped_elements.append((faces, description))
-            _report(f"   ⏭  Skipped over --max-faces {self.max_faces:,}: {description}")
-            return None
+        # Before the clock starts: the probe is per file, not per element.
+        self._ensure_unit_correction(ifc_file)
 
         started = time.perf_counter()
         try:
@@ -622,7 +614,7 @@ class IFCGeometryProcessor:
             # here rather than to the finished mesh because the transformation
             # below is identity under USE_WORLD_COORDS - the placement is already
             # baked into these vertices, so scaling them scales all of it.
-            correction = self._unit_correction_for(ifc_file)
+            correction = self.unit_correction or 1.0
             if correction != 1.0:
                 vertices = vertices * correction
 

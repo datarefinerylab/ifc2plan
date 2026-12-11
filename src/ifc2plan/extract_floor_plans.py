@@ -13,6 +13,7 @@ from ifc_processor import (
     process_storeys_space_only,
     print_ifc_overview,
     StoreySelectionError,
+    ElementSelectionError,
 )
 
 
@@ -71,8 +72,6 @@ def print_run_plan(args, ifc_paths, selected_formatters):
     print(f"  writing    {outputs}")
     print(f"  cut at     {args.section_offset:g} m above each storey elevation")
     print(f"  output     {Path(args.output).absolute()}")
-    if args.max_elements:
-        print(f"  note       stopping after {args.max_elements} elements per storey")
 
 
 def print_written_files(written_files, output_root):
@@ -116,8 +115,9 @@ def process_ifc_file(ifc_path, context):
             process_storeys_space_only(context)
         else:
             process_storeys(context)
-    except StoreySelectionError:
-        # The user asked for storeys that do not exist. That is not a per-file
+    except (StoreySelectionError, ElementSelectionError):
+        # The user asked for storeys that do not exist, or gave a --filter /
+        # --exclude-* value that cannot be honoured. That is not a per-file
         # processing failure to log and move past - the whole run is wrong.
         raise
     except Exception as e:
@@ -128,6 +128,13 @@ def process_ifc_file(ifc_path, context):
 
 def main():
     """Main function with modernized argument parsing"""
+
+    # The run log uses emoji and box-drawing characters. A Windows console's
+    # code page (cp1252) cannot encode them and the first print would crash the
+    # run; UTF-8 output is understood by every terminal this is run in.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
         description="Extract 2D floor plans (PNG / WKT CSV) from IFC building models.",
@@ -193,7 +200,23 @@ Run this script by its path, as above - it is not installed as a command.
                            "to a height that does; the run reports when that happens.")
     what.add_argument("--naming-conversion", type=str, default=None, metavar="CSV",
                       help="CSV mapping room names to English. Format: original,english")
-    what.add_argument("--filter", help="Filter expression for IfcOpenShell")
+    what.add_argument("--filter", metavar="EXPR",
+                      help="IfcOpenShell selector expression; only matching elements are "
+                           "read, rooms included. Example: --filter \"IfcProduct, ! "
+                           "IfcBuildingElementProxy\". An expression matching nothing is "
+                           "an error.")
+    what.add_argument("--exclude-types", nargs='+', default=None, metavar="TYPE",
+                      help="Leave out these IFC classes, subtypes included "
+                           "(e.g. IfcBuildingElementProxy). Applies to images and CSV")
+    what.add_argument("--exclude-names", nargs='+', default=None, metavar="TEXT",
+                      help="Leave out elements whose Name or ObjectType contains any of "
+                           "these (case-insensitive), e.g. --exclude-names clash")
+
+    what.add_argument("--opening-boxes", action="store_true",
+                      help="Draw every door and window as a simple box. Where one fills an "
+                           "opening, the opening is cut and the door's own geometry is never "
+                           "converted, which is much faster on detailed models; otherwise the "
+                           "element is cut and boxed. Rows keep the door/window's type and name")
 
     look = parser.add_argument_group(
         "how the image looks",
@@ -214,17 +237,9 @@ Run this script by its path, as above - it is not installed as a command.
                        help="Convert element geometry across multiple cores. Each worker "
                             "holds its own copy of the model, so the pool is sized against "
                             "available memory as well as core count")
-    speed.add_argument("--max-elements", type=int, default=None,
-                       help="Stop after this many elements per storey (for trying things out)")
     speed.add_argument("--slow-element-seconds", type=float, default=SLOW_ELEMENT_SECONDS,
                        help=f"Report any element taking longer than this to convert "
                             f"(default: {SLOW_ELEMENT_SECONDS})")
-    speed.add_argument("--max-faces", type=int, default=None,
-                       help="Skip elements whose representation declares more faces than this. "
-                            "Off by default: it trades completeness for speed, and a handful of "
-                            "highly tessellated elements can be most of a run's time")
-    speed.add_argument("--tolerance", type=float, default=1e-6,
-                       help="Geometric tolerance")
 
     args = parser.parse_args()
 
@@ -252,8 +267,9 @@ Run this script by its path, as above - it is not installed as a command.
         "engine": ShapelyTrimeshEngine(),
         "filter_fn": space_filter() if args.space_only else default_filter(),
         "filter": args.filter,
+        "exclude_types": args.exclude_types,
+        "exclude_names": args.exclude_names,
         "style": args.style,
-        "max_elements": args.max_elements,
         "naming_conversion": naming_conversion,
         "colored_spaces": args.colored_spaces,
         "both": args.both,
@@ -262,7 +278,7 @@ Run this script by its path, as above - it is not installed as a command.
         "written_files": [],
         "section_offset": args.section_offset,
         "slow_seconds": args.slow_element_seconds,
-        "max_faces": args.max_faces,
+        "opening_boxes": args.opening_boxes,
     }
 
     # Setup formatters
@@ -284,7 +300,7 @@ Run this script by its path, as above - it is not installed as a command.
     for ifc_path in ifc_paths:
         try:
             process_ifc_file(ifc_path, context)
-        except StoreySelectionError as exc:
+        except (StoreySelectionError, ElementSelectionError) as exc:
             print(f"\n❌ {exc}")
             return 2
 
