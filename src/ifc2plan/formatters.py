@@ -1,10 +1,21 @@
-import pandas as pd
+import math
+from functools import lru_cache
+from collections import OrderedDict, namedtuple
 from typing import List, Tuple
 
-import matplotlib.pyplot as plt
-import matplotlib.patches as patches
-from shapely.geometry import Polygon, MultiPolygon
+import matplotlib
+import numpy as np
+import pandas as pd
+import shapely
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
+from matplotlib.patches import PathPatch, Polygon as MplPolygon, Rectangle
+from matplotlib.path import Path
+from shapely.geometry import Polygon, MultiPolygon, box
+from shapely.geometry.polygon import orient
 from shapely import to_wkt, from_wkt, set_precision
+
+import ifcopenshell.ifcopenshell_wrapper as ifc_wrapper
 
 from geometry_engine import create_geometry_engine
 
@@ -38,550 +49,436 @@ class Formatter:
         print(f"  → {path.name}{detail}")
 
 
+# ── Drawing styles ───────────────────────────────────────────────────────────
+#
+# Two styles, both drawn the way architects draw a plan. `architectural` is
+# line work only; `presentation` is the same drawing with each room filled by the
+# function family of its type.
+
+STYLES = ("architectural", "presentation")
+
+INK = "#1a1a1a"          # cut structure, labels, title, scale bar
+ELEMENT_LINE = "#6b6b6b"  # everything that is drawn but not cut
+ROOM_LINE = "#c8c8c8"     # room outlines (hairline)
+HATCH_LINE = "#9a9a9a"
+
+# A family is how a room is used. The fills were validated as a set (colour-blind
+# and normal vision, every pair) - do not add a hue without re-validating.
+Family = namedtuple("Family", "label fill hatch")
+
+FAMILIES = OrderedDict([
+    ("wet",         Family("Wet rooms", "#5197e6", False)),
+    ("day",         Family("Day / living", "#f5b833", False)),
+    ("sleeping",    Family("Sleeping", "#f199bd", False)),
+    ("outdoor",     Family("Outdoor", "#33a145", False)),
+    ("circulation", Family("Circulation", "#e2e2e2", False)),
+    ("service",     Family("Service & storage", "#ffffff", True)),
+    ("unmapped",    Family("Unclassified", None, False)),  # outline only: never hides a room under it
+])
+
+
+def _family_table(**families):
+    return {room_type: family
+            for family, room_types in families.items()
+            for room_type in room_types.split(",")}
+
+
+# Room type (as the naming conversion translates it, lower case) -> family.
+# The single place that decides which room is drawn in which colour.
+ROOM_FAMILY_BY_TYPE = _family_table(
+    wet="bathroom,toilet,shower,wc,washroom",
+    day="livingroom,living room,kitchen,study,study room,dining,shops,stores,office",
+    sleeping="bedroom",
+    outdoor="balcony,terrace,patio,outside,inner courtyard,indoor garden",
+    circulation="corridor,entrance,entrance hall,hall,traffic room,circulation,"
+                "staircase,elevator,elevator hall,gallery,general",
+    service="storage,bike storage,bikes,scooters,scootmobiles,service room,serviceroom,"
+            "server room,serverroom,shaft,elevator shaft,wtw,esco,"
+            "central energy recovery airflow,cera,walk-in",
+)
+
+
+def room_family(room_type):
+    """Family key of a room type; anything unknown or untranslated is 'unmapped'."""
+    if not room_type:
+        return "unmapped"
+    return ROOM_FAMILY_BY_TYPE.get(str(room_type).strip().lower(), "unmapped")
+
+
+POCHE_TYPES = frozenset({"IfcWall", "IfcWallStandardCase", "IfcColumn", "IfcCurtainWall"})
+OPENING_TYPES = frozenset({"IfcDoor", "IfcWindow"})
+
+
+@lru_cache(maxsize=None)
+def _type_and_ancestors(type_name):
+    """The entity name plus every supertype, from whichever schema knows it."""
+    names = {type_name}
+    for schema_name in ("IFC4", "IFC2X3"):
+        try:
+            declaration = ifc_wrapper.schema_by_name(schema_name).declaration_by_name(type_name)
+        except Exception:
+            continue
+        while declaration is not None:
+            names.add(declaration.name())
+            declaration = declaration.supertype() if hasattr(declaration, "supertype") else None
+        break
+    return frozenset(names)
+
+
+def element_category(type_name):
+    """room / poche / opening / other, subtypes included (IfcWallElementedCase is a wall)."""
+    ancestors = _type_and_ancestors(type_name)
+    if "IfcSpace" in ancestors:
+        return "room"
+    if ancestors & POCHE_TYPES:
+        return "poche"
+    if ancestors & OPENING_TYPES:
+        return "opening"
+    return "other"
+
+
+def north_angle_degrees(true_north):
+    """
+    Clockwise angle from the top of the page to north.
+
+    `true_north` is the model's TrueNorth direction (x, y) in plan coordinates,
+    or None when the model has none - then +Y is north and the arrow points up.
+    """
+    if true_north is None:
+        return 0.0
+    x, y = true_north
+    return math.degrees(math.atan2(x, y))
+
+
+def _nice_length(limit):
+    """The largest round length (metres) that is at most `limit`."""
+    best = 0.5
+    for power in (0.1, 1, 10, 100):
+        for step in (1, 2, 5):
+            value = step * power
+            if value <= limit:
+                best = value
+    return best
+
+
+def _flatten(poly):
+    if poly is None or poly.is_empty:
+        return []
+    if isinstance(poly, Polygon):
+        return [poly]
+    if isinstance(poly, MultiPolygon):
+        return [p for p in poly.geoms if not p.is_empty]
+    return [p for p in getattr(poly, "geoms", []) if isinstance(p, Polygon) and not p.is_empty]
+
+
+def _compound_path(polygons):
+    """
+    One matplotlib Path for many polygons, holes included.
+
+    Rings are oriented (exterior counter-clockwise, holes clockwise) so the
+    non-zero fill rule leaves holes empty and merges overlaps.
+    """
+    vertices, codes = [], []
+    for poly in polygons:
+        poly = orient(poly, 1.0)
+        for ring in [poly.exterior, *poly.interiors]:
+            xy = np.asarray(ring.coords)[:, :2]
+            vertices.append(xy)
+            codes.extend([Path.MOVETO] + [Path.LINETO] * (len(xy) - 2) + [Path.CLOSEPOLY])
+    if not vertices:
+        return None
+    return Path(np.concatenate(vertices), codes)
+
+
 class FloorPlanImageFormatter(Formatter):
-    """Generate floor plan images using matplotlib (headless)"""
+    """Draw floor plans as PNG images (headless, matplotlib's Agg backend)."""
+
+    DPI = 300
+    AUTO_LONG_SIDE = 4000
 
     def __init__(self, context):
         super().__init__(context)
-        style = context.get('style', 'professional')
+        style = context.get('style', 'architectural')
+        if style not in STYLES:
+            raise ValueError(f"unknown style {style!r}; choose from {', '.join(STYLES)}")
+        self.style = style
+        self.last_render = {}
 
-        if style == 'professional':
-            self._setup_professional_style()
-        elif style == 'minimal':
-            self._setup_minimal_style()
-        elif style == 'colorful':
-            self._setup_colorful_style()
-        elif style == 'technical':
-            self._setup_technical_style()
+        if (style == 'presentation' or context.get('both')) and not context.get('naming_conversion'):
+            print("  ⚠️  The presentation style colours rooms by function, which needs "
+                  "translated room names; without a naming conversion most rooms will "
+                  "be unclassified. Try --naming-conversion naming_conversion.csv")
 
-    def _setup_professional_style(self):
-        """Professional architectural color scheme"""
-        self.colors = {
-            'IfcWall': '#2C3E50',  # Dark blue-gray for walls
-            'IfcWallStandardCase': '#2C3E50',
-            'IfcSlab': '#ECF0F1',  # Light gray for slabs/floors
-            'IfcColumn': '#34495E',  # Darker gray for columns
-            'IfcBeam': '#8B4513',  # Brown for beams
-            'IfcDoor': '#E67E22',  # Orange for doors
-            'IfcWindow': '#3498DB',  # Blue for windows
-            'IfcStair': '#9B59B6',  # Purple for stairs
-            'IfcStairFlight': '#9B59B6',
-            'IfcRailing': '#95A5A6',  # Medium gray for railings
-            'IfcRamp': '#F39C12',  # Yellow for ramps
-            'IfcFurnishingElement': '#16A085',  # Teal for furniture
-            'IfcBuildingElementProxy': '#7F8C8D',  # Gray for proxies
-            'IfcCovering': '#D5DBDB',  # Very light gray for coverings
-            'IfcFlowTerminal': '#E74C3C',  # Red for MEP terminals
-            'IfcDistributionElement': '#C0392B',  # Dark red for MEP
-            'IfcSpace': '#F8F9FA',  # Almost white for spaces
-            'IfcZone': '#F1C40F',  # Yellow for zones
-        }
-
-        # Room type color palette
-        self.room_type_colors = {
-            'bedroom': '#FFB6C1',  # Light pink
-            'bathroom': '#87CEEB',  # Sky blue
-            'livingroom': '#98FB98',  # Pale green
-            'study room': '#DDA0DD',  # Plum
-            'storage': '#F0E68C',  # Khaki
-            'corridor': '#E0E0E0',  # Light gray
-            'staircase': '#D8BFD8',  # Thistle
-            'elevator': '#B0C4DE',  # Light steel blue
-            'elevator shaft': '#B0C4DE',
-            'elevator hall': '#AFEEEE',  # Pale turquoise
-            'balcony': '#FFDAB9',  # Peach puff
-            'terrace': '#FFDAB9',
-            'entrance': '#F5DEB3',  # Wheat
-            'entrance hall': '#F5DEB3',
-            'circulation': '#D3D3D3',  # Light gray
-            'bike storage': '#FFE4B5',  # Moccasin
-            'service room': '#FAFAD2',  # Light goldenrod
-            'general': '#F5F5DC',  # Beige
-            'shops': '#FFE4E1',  # Misty rose
-            'scooters': '#FFFACD',  # Lemon chiffon
-            'shaft': '#C0C0C0',  # Silver
-            'server room': '#E6E6FA',  # Lavender
-            'inner courtyard': '#F0FFF0',  # Honeydew
-            'gallery': '#FFF0F5',  # Lavender blush
-            'not defined': '#FFFFFF',  # White
-            'area': '#F8F8FF',  # Ghost white
-            'room': '#FAF0E6',  # Linen
-        }
-
-        self.line_weights = {
-            'IfcWall': 2.0, 'IfcWallStandardCase': 2.0, 'IfcSlab': 0.5,
-            'IfcColumn': 2.0, 'IfcBeam': 1.5, 'IfcDoor': 1.0, 'IfcWindow': 1.0,
-            'IfcStair': 1.5, 'IfcStairFlight': 1.5, 'IfcRailing': 0.8, 'default': 0.5
-        }
-        self.alphas = {
-            'IfcWall': 0.9, 'IfcWallStandardCase': 0.9, 'IfcSlab': 0.3,
-            'IfcColumn': 0.9, 'IfcBeam': 0.8, 'IfcDoor': 0.8, 'IfcWindow': 0.7,
-            'IfcStair': 0.8, 'IfcSpace': 0.6, 'default': 0.7
-        }
-
-    def _setup_minimal_style(self):
-        """Clean minimal black and white style"""
-        base_color = '#2C3E50'
-        light_color = '#ECF0F1'
-
-        self.colors = {
-            'IfcWall': base_color, 'IfcWallStandardCase': base_color,
-            'IfcSlab': light_color, 'IfcColumn': base_color, 'IfcBeam': base_color,
-            'IfcDoor': '#95A5A6', 'IfcWindow': '#BDC3C7', 'IfcStair': base_color,
-            'IfcStairFlight': base_color, 'IfcRailing': '#95A5A6', 'IfcSpace': light_color
-        }
-
-        # Minimal grayscale room type colors
-        self.room_type_colors = {
-            'bedroom': '#E8E8E8', 'bathroom': '#D8D8D8', 'livingroom': '#C8C8C8',
-            'study room': '#E0E0E0', 'storage': '#F0F0F0', 'corridor': '#D0D0D0',
-            'staircase': '#C0C0C0', 'elevator': '#D5D5D5', 'elevator shaft': '#D5D5D5',
-            'elevator hall': '#E5E5E5', 'balcony': '#F5F5F5', 'terrace': '#F5F5F5',
-            'entrance': '#EBEBEB', 'entrance hall': '#EBEBEB', 'circulation': '#DADADA',
-            'bike storage': '#EDEDED', 'service room': '#F2F2F2', 'general': '#F8F8F8',
-            'shops': '#E3E3E3', 'scooters': '#F7F7F7', 'shaft': '#CDCDCD',
-            'server room': '#E7E7E7', 'inner courtyard': '#FAFAFA', 'gallery': '#F9F9F9',
-            'not defined': '#FFFFFF', 'area': '#FCFCFC', 'room': '#F6F6F6',
-        }
-
-        self.line_weights = {k: 1.0 for k in self.colors.keys()}
-        self.line_weights['default'] = 1.0
-        self.alphas = {k: 0.8 for k in self.colors.keys()}
-        self.alphas['IfcSlab'] = 0.2
-        self.alphas['IfcSpace'] = 0.6
-        self.alphas['default'] = 0.8
-
-    def _setup_colorful_style(self):
-        """Bright, colorful style for presentations"""
-        self.colors = {
-            'IfcWall': '#FF6B6B',  # Bright red
-            'IfcWallStandardCase': '#FF6B6B',
-            'IfcSlab': '#FFE66D',  # Bright yellow
-            'IfcColumn': '#4ECDC4',  # Turquoise
-            'IfcBeam': '#45B7D1',  # Sky blue
-            'IfcDoor': '#FFA07A',  # Light salmon
-            'IfcWindow': '#98D8E8',  # Light blue
-            'IfcStair': '#DDA0DD',  # Plum
-            'IfcStairFlight': '#DDA0DD',
-            'IfcRailing': '#F0E68C',  # Khaki
-            'IfcRamp': '#FFB347',  # Peach
-            'IfcFurnishingElement': '#90EE90',  # Light green
-            'IfcSpace': '#F0F8FF',  # Alice blue
-        }
-
-        # Vibrant room type colors for colorful style
-        self.room_type_colors = {
-            'bedroom': '#FFB3E6',  # Bright pink
-            'bathroom': '#66D9EF',  # Bright cyan
-            'livingroom': '#A6E57A',  # Bright lime green
-            'study room': '#E6A8FF',  # Bright lavender
-            'storage': '#FFE680',  # Bright yellow
-            'corridor': '#E0E0E0',  # Light gray
-            'staircase': '#E6B3FF',  # Bright purple
-            'elevator': '#99CCFF',  # Bright blue
-            'elevator shaft': '#99CCFF',
-            'elevator hall': '#80F5F5',  # Bright turquoise
-            'balcony': '#FFD9A3',  # Bright peach
-            'terrace': '#FFD9A3',
-            'entrance': '#FFEAB3',  # Bright cream
-            'entrance hall': '#FFEAB3',
-            'circulation': '#CCCCCC',  # Gray
-            'bike storage': '#FFECB3',  # Bright beige
-            'service room': '#FFFFB3',  # Bright lemon
-            'general': '#FFFFCC',  # Pale yellow
-            'shops': '#FFD6E0',  # Bright rose
-            'scooters': '#FFFFCC',  # Pale yellow
-            'shaft': '#CCCCCC',  # Gray
-            'server room': '#D9B3FF',  # Bright lilac
-            'inner courtyard': '#E6FFE6',  # Bright mint
-            'gallery': '#FFE6F0',  # Bright blush
-            'not defined': '#FFFFFF',  # White
-            'area': '#F0F8FF',  # Alice blue
-            'room': '#FFF5E6',  # Cream
-        }
-
-        self.line_weights = {k: 1.5 for k in self.colors.keys()}
-        self.line_weights['default'] = 1.5
-        self.alphas = {k: 0.7 for k in self.colors.keys()}
-        self.alphas['IfcSlab'] = 0.4
-        self.alphas['IfcSpace'] = 0.6
-        self.alphas['default'] = 0.7
-
-    def _setup_technical_style(self):
-        """Technical architectural drawing style - line only, no fills"""
-        # All elements use black lines, no fills
-        self.colors = {k: 'none' for k in [
-            'IfcWall', 'IfcWallStandardCase', 'IfcSlab', 'IfcColumn', 'IfcBeam',
-            'IfcDoor', 'IfcWindow', 'IfcStair', 'IfcStairFlight', 'IfcRailing',
-            'IfcRamp', 'IfcFurnishingElement', 'IfcSpace', 'IfcZone'
-        ]}
-
-        # Different line weights for hierarchy
-        self.line_weights = {
-            'IfcWall': 2.0,  # Thick lines for walls
-            'IfcWallStandardCase': 2.0,
-            'IfcColumn': 2.0,  # Thick for structure
-            'IfcBeam': 1.5,  # Medium for beams
-            'IfcSlab': 1.0,  # Medium for slabs
-            'IfcDoor': 1.0,  # Medium for openings
-            'IfcWindow': 1.0,
-            'IfcStair': 1.5,  # Medium for stairs
-            'IfcStairFlight': 1.5,
-            'IfcRailing': 0.5,  # Thin for details
-            'IfcFurnishingElement': 0.5,  # Thin for furniture
-            'IfcSpace': 0.3,  # Very thin for spaces
-            'default': 1.0
-        }
-
-        # No transparency for technical drawings
-        self.alphas = {k: 0.0 for k in self.colors.keys()}  # 0 = no fill
-        self.alphas['default'] = 0.0
-
-        # Set edge colors to black for all elements
-        self.edge_colors = {k: 'black' for k in self.colors.keys()}
-        self.edge_colors['default'] = 'black'
+    # ── entry point ──────────────────────────────────────────────────────────
 
     def process(self, name: str, elements: list, polygons: List[Tuple[str, str, Polygon, str]]):
-        """Generate professional floor plan image"""
-
+        """Draw one storey in the chosen style, or in both when --both is given."""
         if not polygons:
             print(f"No polygons for level {name}")
             return
 
-        # Determine if we should generate both versions
-        generate_both = self.context.get('both', False)
-        colored_spaces = self.context.get('colored_spaces', False)
-
-        if generate_both:
-            # Generate black & white version first
-            self._generate_floor_plan(name, elements, polygons, colored_spaces=False, suffix='_bw')
-            # Then generate colored version
-            self._generate_floor_plan(name, elements, polygons, colored_spaces=True, suffix='_colored')
+        if self.context.get('both', False):
+            for style in STYLES:
+                self._render(name, polygons, style, f"_floor_plan_{style}", self.context)
         else:
-            # Generate single version based on colored_spaces flag
-            self._generate_floor_plan(name, elements, polygons, colored_spaces=colored_spaces, suffix='')
+            self._render(name, polygons, self.style, "_floor_plan", self.context)
 
-    def _generate_floor_plan(self, name: str, elements: list, polygons: List[Tuple[str, str, Polygon, str]],
-                             colored_spaces: bool = False, suffix: str = ''):
-        """Generate a single floor plan image with specified coloring"""
-
-        # Create figure with better DPI and size
-        plt.style.use('default')  # Reset to clean style
-        fig, ax = plt.subplots(1, 1, figsize=(16, 12))
-        fig.patch.set_facecolor('white')
-
-        # Calculate bounds with better padding
-        all_bounds = []
-        for elem_type, elem_name, poly, room_type, *_ in polygons:
-            if poly and not poly.is_empty:
-                all_bounds.extend(poly.bounds)
-
-        if all_bounds:
-            min_x, min_y = min(all_bounds[::2]), min(all_bounds[1::2])
-            max_x, max_y = max(all_bounds[::2]), max(all_bounds[1::2])
-
-            # Better padding calculation
-            range_x, range_y = max_x - min_x, max_y - min_y
-            max_range = max(range_x, range_y)
-            padding = max_range * 0.05  # 5% padding
-
-            ax.set_xlim(min_x - padding, max_x + padding)
-            ax.set_ylim(min_y - padding, max_y + padding)
-
-        # Group polygons by type for better rendering order
-        # Also track room types for IfcSpace elements
-        polygon_groups = {}
-        room_type_groups = {}  # Track unique room types for legend
-
-        for elem_type, elem_name, poly, room_type, *_ in polygons:
-            if elem_type not in polygon_groups:
-                polygon_groups[elem_type] = []
-            polygon_groups[elem_type].append((elem_name, poly, room_type))
-
-            # Track room types for IfcSpace elements
-            if elem_type == 'IfcSpace' and room_type:
-                if room_type not in room_type_groups:
-                    room_type_groups[room_type] = []
-                room_type_groups[room_type].append((elem_name, poly))
-
-        # Render in specific order (background to foreground)
-        render_order = [
-            'IfcSpace', 'IfcZone', 'IfcSlab', 'IfcCovering',  # Background elements
-            'IfcWall', 'IfcWallStandardCase', 'IfcColumn',  # Structure
-            'IfcBeam', 'IfcStair', 'IfcStairFlight', 'IfcRamp',  # Major elements
-            'IfcDoor', 'IfcWindow',  # Openings
-            'IfcRailing', 'IfcFurnishingElement',  # Details
-            'IfcFlowTerminal', 'IfcDistributionElement'  # MEP
-        ]
-
-        # Add any types not in the order to the end
-        all_types = set(polygon_groups.keys())
-        for elem_type in all_types:
-            if elem_type not in render_order:
-                render_order.append(elem_type)
-
-        # Draw polygons in order
-        for elem_type in render_order:
-            if elem_type not in polygon_groups:
-                continue
-
-            color = self.colors.get(elem_type, '#95A5A6')  # Default gray
-            alpha = self.alphas.get(elem_type, self.alphas['default'])
-            line_weight = self.line_weights.get(elem_type, self.line_weights['default'])
-
-            for elem_name, poly, room_type in polygon_groups[elem_type]:
-                if poly is None or poly.is_empty:
-                    continue
-
-                # Determine edge color and fill behavior
-                if hasattr(self, 'edge_colors'):  # Technical style
-                    edge_color = self.edge_colors.get(elem_type, self.edge_colors['default'])
-                    fill_color = 'none'  # No fill for technical drawings
-                    alpha = 0.0
-                else:
-                    # Use room type color for IfcSpace elements only if colored_spaces is enabled
-                    if elem_type == 'IfcSpace' and room_type and colored_spaces and hasattr(self, 'room_type_colors'):
-                        fill_color = self.room_type_colors.get(room_type, color)
-                    else:
-                        fill_color = color
-                    edge_color = self._darken_color(fill_color) if elem_type != 'IfcWall' else 'black'
-
-                if isinstance(poly, Polygon):
-                    self._draw_polygon(ax, poly, fill_color, alpha, edge_color, line_weight)
-                elif isinstance(poly, MultiPolygon):
-                    for p in poly.geoms:
-                        self._draw_polygon(ax, p, fill_color, alpha, edge_color, line_weight)
-
-        # Enhanced styling
-        ax.set_aspect('equal')
-
-        # Professional grid
-        ax.grid(True, alpha=0.2, linestyle='-', linewidth=0.5, color='gray')
-        ax.set_axisbelow(True)
-
-        # Clean, professional title
-        ax.set_title(f'Floor Plan - {name}',
-                     fontsize=20, fontweight='bold', pad=20,
-                     fontfamily='sans-serif')
-
-        # Axis labels with units
-        ax.set_xlabel('Distance (m)', fontsize=14, fontweight='medium')
-        ax.set_ylabel('Distance (m)', fontsize=14, fontweight='medium')
-
-        # Better tick formatting
-        ax.tick_params(axis='both', which='major', labelsize=11)
-
-        # Create professional legend (only show room types if colored_spaces is enabled)
-        self._create_legend(ax, polygon_groups, room_type_groups if colored_spaces else {})
-
-        # Add scale indicator
-        self._add_scale_indicator(ax, all_bounds)
-
-        # Add north arrow (if space allows)
-        self._add_north_arrow(ax)
-
-        # Tight layout with better spacing
-        plt.tight_layout(pad=2.0)
-
-        # Save with high quality
-        output_path = self.context["output_dir"] / f"{name}_floor_plan{suffix}.png"
-        plt.savefig(output_path, dpi=300, bbox_inches='tight',
-                    facecolor='white', edgecolor='none')
-        plt.close()
-
-        version_text = "colored" if colored_spaces else "black & white"
-        self.record_output(output_path, f"   ({version_text} floor plan)")
-
-    def _draw_polygon(self, ax, poly, color, alpha, edge_color, line_weight):
-        """Draw a single polygon with proper styling"""
-
-        # Handle technical style (line-only drawing)
-        if color == 'none' or alpha == 0.0:
-            # Draw only the outline
-            x, y = poly.exterior.xy
-            ax.plot(x, y, color=edge_color, linewidth=line_weight, solid_capstyle='round')
-
-            # Draw holes as lines
-            for interior in poly.interiors:
-                x, y = interior.xy
-                ax.plot(x, y, color=edge_color, linewidth=line_weight * 0.7, solid_capstyle='round')
-        else:
-            # Draw filled polygon (other styles)
-            x, y = poly.exterior.xy
-            ax.fill(x, y, color=color, alpha=alpha, edgecolor=edge_color,
-                    linewidth=line_weight, zorder=1)
-
-            # Holes (if any)
-            for interior in poly.interiors:
-                x, y = interior.xy
-                ax.fill(x, y, color='white', alpha=0.9, edgecolor=edge_color,
-                        linewidth=line_weight * 0.7, zorder=2)
-
-    def _darken_color(self, color_hex, factor=0.7):
-        """Darken a hex color for edge rendering"""
-        import matplotlib.colors as mcolors
-        try:
-            rgb = mcolors.hex2color(color_hex)
-            darkened = tuple(c * factor for c in rgb)
-            return mcolors.rgb2hex(darkened)
-        except:
-            return 'black'
+    # ── layout ───────────────────────────────────────────────────────────────
+    #
+    # Everything is laid out in pixels of the final image, in units of u = 1% of
+    # its long side, so the same drawing scales to any --width/--height.
 
     @staticmethod
-    def _legend_gap_patch():
-        """
-        The blank row that separates the room types from the elements.
-
-        It has to be a handle with an empty label, because that is the only way
-        to put a gap between two groups of a matplotlib legend. It must not draw
-        anything, though: a white swatch on the legend's off-white frame reads as
-        an entry whose colour swatch failed to render, which is what it looked
-        like before - a legend row with no name.
-        """
-        return patches.Rectangle((0, 0), 1, 1, facecolor='none', edgecolor='none')
-
-    @staticmethod
-    def _legend_label(elem_type):
-        """The name an IFC entity type is drawn under in the legend."""
-        return elem_type.replace('Ifc', '').replace('StandardCase', '')
-
-    def _element_legend_rows(self, polygon_groups):
-        """
-        The element rows of the legend, keyed by the label the reader sees.
-
-        polygon_groups is keyed by IFC entity type, and several types share a
-        label: IfcWall and IfcWallStandardCase both read "Wall" and are both
-        drawn in the same colour, so one row per type drew that row twice with
-        nothing to tell the copies apart (issue #30). Keying on the label folds
-        them together; the first type to appear supplies the swatch, which is
-        the colour the reader is looking at either way.
-
-        Types with no colour are dropped here rather than while drawing, so the
-        count this returns is the number of rows the legend would actually have.
-        """
-        rows = {}
-        for elem_type in polygon_groups:
-            if elem_type == 'IfcSpace' or elem_type not in self.colors:
-                continue
-            rows.setdefault(
-                self._legend_label(elem_type),
-                (self.colors[elem_type],
-                 self.alphas.get(elem_type, self.alphas['default'])),
-            )
-        return rows
-
-    def _create_legend(self, ax, polygon_groups, room_type_groups):
-        """Create a professional legend with room types"""
-        # Skip legend for technical style (line-only drawings)
-        if hasattr(self, 'edge_colors'):
-            return
-
-        legend_elements = []
-        legend_labels = []
-
-        # Add room types to legend if we have room type colors
-        if hasattr(self, 'room_type_colors') and room_type_groups:
-            # Sort room types alphabetically for consistent legend
-            sorted_room_types = sorted(room_type_groups.keys())
-
-            for room_type in sorted_room_types:
-                if room_type in self.room_type_colors:
-                    color = self.room_type_colors[room_type]
-                    alpha = self.alphas.get('IfcSpace', 0.6)
-
-                    # Create legend patch
-                    patch = patches.Rectangle((0, 0), 1, 1,
-                                              facecolor=color, alpha=alpha,
-                                              edgecolor=self._darken_color(color),
-                                              linewidth=1)
-                    legend_elements.append(patch)
-
-                    # Capitalize first letter of each word for display
-                    display_label = room_type.title()
-                    legend_labels.append(display_label)
-
-        # Add other element types (non-spaces), one row per label rather than one
-        # row per entity type
-        element_rows = self._element_legend_rows(polygon_groups)
-
-        if element_rows and len(element_rows) <= 12:  # Don't overcrowd legend
-            # Add separator if we have both room types and other elements
-            if legend_elements:
-                legend_elements.append(self._legend_gap_patch())
-                legend_labels.append('')  # Empty label for separator
-
-            for clean_label, (color, alpha) in element_rows.items():
-                # Create legend patch
-                patch = patches.Rectangle((0, 0), 1, 1,
-                                          facecolor=color, alpha=alpha,
-                                          edgecolor=self._darken_color(color),
-                                          linewidth=1)
-                legend_elements.append(patch)
-                legend_labels.append(clean_label)
-
-        if legend_elements:
-            # Determine legend title based on content
-            if room_type_groups:
-                legend_title = 'Room Types & Elements'
-            else:
-                legend_title = 'Elements'
-
-            legend = ax.legend(legend_elements, legend_labels,
-                               loc='upper left', bbox_to_anchor=(1.02, 1),
-                               frameon=True, fancybox=True, shadow=True,
-                               fontsize=9, title=legend_title,
-                               title_fontsize=11)
-            legend.get_frame().set_facecolor('white')
-            legend.get_frame().set_alpha(0.95)
-
-    def _add_scale_indicator(self, ax, bounds):
-        """Add a scale indicator to the plot"""
+    def _plan_extent(polygons):
+        bounds = [row[2].bounds for row in polygons if row[2] is not None and not row[2].is_empty]
         if not bounds:
-            return
+            return 0.0, 0.0, 1.0, 1.0
+        arr = np.array(bounds)
+        return arr[:, 0].min(), arr[:, 1].min(), arr[:, 2].max(), arr[:, 3].max()
 
-        # Calculate appropriate scale length
-        range_x = max(bounds[::2]) - min(bounds[::2])
+    @staticmethod
+    def _frame(width, height, legend):
+        """Pixel rectangle available to the plan, and the unit u."""
+        u = max(width, height) / 100.0
+        left = 4 * u
+        right = width - 4 * u - (26 * u if legend else 0)
+        top = 9 * u
+        bottom = height - 12 * u
+        return u, left, top, right, bottom
 
-        # Choose nice round number for scale
-        if range_x > 50:
-            scale_length = 10
-        elif range_x > 20:
-            scale_length = 5
-        elif range_x > 10:
-            scale_length = 2
-        else:
-            scale_length = 1
+    def _canvas_size(self, dx, dy, legend):
+        """(width, height) in pixels: as requested, else from the plan's aspect."""
+        want_w = self.context.get('width')
+        want_h = self.context.get('height')
+        if want_w and want_h:
+            return int(want_w), int(want_h)
 
-        # Position in bottom right
-        xlim = ax.get_xlim()
-        ylim = ax.get_ylim()
+        long_side = self.AUTO_LONG_SIDE
+        u = long_side / 100.0
+        extra_w = 8 * u + (26 * u if legend else 0)
+        extra_h = 21 * u
+        k = min((long_side - extra_w) / dx, (long_side - extra_h) / dy)
+        width = int(round(dx * k + extra_w))
+        height = int(round(dy * k + extra_h))
 
-        scale_x = xlim[1] - (xlim[1] - xlim[0]) * 0.15
-        scale_y = ylim[0] + (ylim[1] - ylim[0]) * 0.05
+        # One side given: keep the plan's aspect for the other.
+        if want_w:
+            return int(want_w), max(1, int(round(height * want_w / width)))
+        if want_h:
+            return max(1, int(round(width * want_h / height))), int(want_h)
+        return width, height
 
-        # Draw scale line
-        ax.plot([scale_x - scale_length, scale_x], [scale_y, scale_y],
-                'k-', linewidth=3, solid_capstyle='butt')
+    # ── rendering ────────────────────────────────────────────────────────────
 
-        # Add scale text
-        ax.text(scale_x - scale_length / 2, scale_y + (ylim[1] - ylim[0]) * 0.02,
-                f'{scale_length}m', ha='center', va='bottom',
-                fontsize=10, fontweight='bold',
-                bbox=dict(boxstyle="round,pad=0.3", facecolor='white', alpha=0.8))
+    def _render(self, name, polygons, style, file_stem, context):
+        presentation = style == 'presentation'
+        min_x, min_y, max_x, max_y = self._plan_extent(polygons)
+        dx, dy = max(max_x - min_x, 1e-6), max(max_y - min_y, 1e-6)
 
-    def _add_north_arrow(self, ax):
-        """Add a simple north arrow"""
-        xlim = ax.get_xlim()
-        ylim = ax.get_ylim()
+        groups = {"room": [], "poche": [], "opening": [], "other": []}
+        for row in polygons:
+            elem_type, poly = row[0], row[2]
+            parts = _flatten(poly)
+            if parts:
+                groups[element_category(elem_type)].append((row, parts))
 
-        # Position in top right
-        arrow_x = xlim[1] - (xlim[1] - xlim[0]) * 0.05
-        arrow_y = ylim[1] - (ylim[1] - ylim[0]) * 0.05
+        families_present = []
+        if presentation:
+            seen = {room_family(row[3]) for row, _ in groups["room"]}
+            families_present = [key for key in FAMILIES if key in seen]
+        legend = bool(families_present)
 
-        # Simple north arrow
-        ax.annotate('N', xy=(arrow_x, arrow_y), xytext=(arrow_x, arrow_y - (ylim[1] - ylim[0]) * 0.03),
-                    arrowprops=dict(arrowstyle='->', lw=2, color='black'),
-                    fontsize=12, fontweight='bold', ha='center')
+        width, height = self._canvas_size(dx, dy, legend)
+        u, left, top, right, bottom = self._frame(width, height, legend)
+        k = min((right - left) / dx, (bottom - top) / dy)      # pixels per metre
+        pcx, pcy = (left + right) / 2, (top + bottom) / 2         # plan centre, pixels
+        xc, yc = (min_x + max_x) / 2, (min_y + max_y) / 2
+
+        dpi = self.DPI
+        pt = lambda px: px * 72.0 / dpi                           # noqa: E731
+        line_scale = min(1.5, max(0.4, max(width, height) / 4000.0))
+
+        fig = Figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor='white')
+        canvas = FigureCanvasAgg(fig)
+
+        # Data axes: fills the whole image, so data -> pixel is a plain scale.
+        ax = fig.add_axes([0, 0, 1, 1])
+        ax.set_axis_off()
+        ax.set_xlim(xc - pcx / k, xc + (width - pcx) / k)
+        ax.set_ylim(yc - (height - pcy) / k, yc + pcy / k)
+        # Overlay axes in pixel coordinates (y down) for title, scale bar, legend.
+        ov = fig.add_axes([0, 0, 1, 1], facecolor='none')
+        ov.set_axis_off()
+        ov.set_xlim(0, width)
+        ov.set_ylim(height, 0)
+        ov.set_zorder(10)
+
+        def patch(path, **kw):
+            if path is not None:
+                ax.add_patch(PathPatch(path, **kw))
+
+        def path_of(entries):
+            return _compound_path([p for _, parts in entries for p in parts])
+
+        hair = 0.3 * line_scale  # hairline, in points
+        # Rooms: white (architectural) or family fill (presentation), under all else.
+        # Rooms nest (a dwelling's outline contains its bedrooms), so the largest
+        # are laid down first and the smaller ones drawn over them.
+        hatch_style = {"hatch.linewidth": 0.6 * line_scale}
+        for row, parts in sorted(groups["room"], key=lambda e: -sum(p.area for p in e[1])):
+            family = FAMILIES[room_family(row[3]) if presentation else "unmapped"]
+            path = _compound_path(parts)
+            if family.hatch:
+                patch(path, facecolor='white', edgecolor=HATCH_LINE, linewidth=0,
+                      hatch='////', zorder=1)
+            elif family.fill is not None:
+                patch(path, facecolor=family.fill, edgecolor='none', linewidth=0, zorder=1)
+            patch(path, facecolor='none', edgecolor=ROOM_LINE, linewidth=hair, zorder=1)
+
+        patch(path_of(groups["other"]), facecolor='none', edgecolor=ELEMENT_LINE,
+              linewidth=0.5 * line_scale, zorder=2)
+        patch(path_of(groups["poche"]), facecolor=INK, edgecolor=INK,
+              linewidth=0.3 * line_scale, zorder=3)
+        patch(path_of(groups["opening"]), facecolor='white', edgecolor=INK,
+              linewidth=0.6 * line_scale, zorder=4)
+
+        # Room labels
+        # Walls and doors block a label as areas; other linework (furniture, stairs,
+        # railings) as lines - a slab's area would otherwise block every label.
+        obstacles = [p for key in ("poche", "opening") for _, parts in groups[key] for p in parts]
+        obstacles += [p.boundary for _, parts in groups["other"] for p in parts]
+        self._draw_labels(fig, canvas, ax, groups["room"], obstacles, k, u, pt)
+
+        # Title, scale bar, north arrow, legend
+        ov.text(left, 4 * u, name, fontsize=pt(1.6 * u), color=INK, ha='left', va='top')
+        self._draw_scale_bar(ov, left, height - 4 * u - 5 * u, k, dx, u, pt, line_scale)
+        angle = north_angle_degrees(context.get('true_north'))
+        self._draw_north_arrow(ov, right - 4 * u, height - 8 * u, u, pt, angle)
+        if legend:
+            self._draw_legend(ov, width - 4 * u - 22 * u, top, families_present, u, pt, line_scale)
+
+        self.last_render.update(style=style, families=families_present,
+                                north_angle=angle, size=(width, height))
+
+        output_path = context["output_dir"] / f"{name}{file_stem}.png"
+        with matplotlib.rc_context(hatch_style):
+            fig.savefig(output_path, dpi=dpi, facecolor='white', edgecolor='none')
+        self.record_output(output_path, f"   ({style} floor plan, {width}x{height} px)")
+
+    # ── labels ───────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _label_text(row):
+        """The room's translated type, or its original name when untranslated."""
+        room_type = (row[3] or "").strip()
+        original = (row[4] if len(row) > 4 else "") or ""
+        if not room_type or room_type.lower() == "not defined" or room_type.startswith("remaining_"):
+            room_type = original.strip()
+        return room_type[:1].upper() + room_type[1:]
+
+    def _draw_labels(self, fig, canvas, ax, rooms, obstacles, k, u, pt):
+        """
+        Name each room at its representative point - and only where the name fits.
+
+        The text is measured as rendered, converted to plan coordinates and has to
+        lie wholly inside its room, clear of walls and doors and of every label
+        already placed. A name that does not fit is left off, never squeezed in.
+        """
+        self.last_render = {"labelled": [], "skipped": []}
+        renderer = canvas.get_renderer()
+        to_data = ax.transData.inverted()
+        tree = shapely.STRtree(obstacles) if obstacles else None
+        font_px = min(1.1 * u, max(0.55 * u, 0.28 * k))
+        pad = 0.15 * font_px / k
+        placed = []
+
+        entries = [(row, parts) for row, parts in rooms if self._label_text(row)]
+        entries.sort(key=lambda e: -sum(p.area for p in e[1]))   # big rooms claim space first
+        for row, parts in entries:
+            text = self._label_text(row)
+            poly = max(parts, key=lambda p: p.area)
+            anchor = poly.representative_point()
+            candidates = [text]
+            if " " in text.strip():
+                words = text.split()
+                half = max(range(1, len(words)),
+                           key=lambda i: -abs(len(" ".join(words[:i])) - len(" ".join(words[i:]))))
+                candidates.append(" ".join(words[:half]) + "\n" + " ".join(words[half:]))
+            for candidate in candidates:
+                artist = ax.text(anchor.x, anchor.y, candidate, fontsize=pt(font_px), color=INK,
+                                 ha='center', va='center', multialignment='center',
+                                 linespacing=1.1, zorder=6)
+                bb = artist.get_window_extent(renderer)
+                (x0, y0), (x1, y1) = to_data.transform([(bb.x0, bb.y0), (bb.x1, bb.y1)])
+                label_box = box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+                padded = label_box.buffer(pad, join_style=2)
+                fits = (poly.contains(padded)
+                        and not any(padded.intersects(other) for other in placed)
+                        and not (tree is not None and len(tree.query(padded, predicate='intersects'))))
+                if fits:
+                    placed.append(padded)
+                    self.last_render["labelled"].append((text, label_box))
+                    break
+                artist.remove()
+            else:
+                self.last_render["skipped"].append(text)
+
+    # ── annotations ──────────────────────────────────────────────────────────
+
+    def _draw_scale_bar(self, ov, x0, y0, k, plan_width, u, pt, line_scale):
+        length = _nice_length(plan_width / 4.0)
+        segments, seg_px, bar_h = 4, length * k / 4.0, 1.0 * u
+        for i in range(segments):
+            ov.add_patch(Rectangle((x0 + i * seg_px, y0), seg_px, bar_h,
+                                   facecolor=INK if i % 2 == 0 else 'white',
+                                   edgecolor=INK, linewidth=0.6 * line_scale))
+        for fraction, label in ((0, "0"), (0.5, f"{length / 2:g}"), (1, f"{length:g} m")):
+            ov.text(x0 + fraction * length * k, y0 + bar_h + 0.5 * u, label, fontsize=pt(1.1 * u),
+                    color=INK, ha='center', va='top')
+
+    @staticmethod
+    def _north_arrow_points(cx, cy, length, angle_degrees):
+        """
+        Corner points of the north arrow, in pixel coordinates (y down).
+
+        Returns (tip, left, notch, right, direction): a kite whose tip lies
+        `length / 2` from the centre along the north direction, which is the
+        page's up direction turned `angle_degrees` clockwise.
+        """
+        a = math.radians(angle_degrees)
+        d = np.array([math.sin(a), -math.cos(a)])      # north, in pixels
+        n = np.array([-d[1], d[0]])                    # across the arrow
+        c = np.array([cx, cy], dtype=float)
+        tip = c + d * length / 2
+        tail = c - d * length / 2
+        left = tail + n * length * 0.22
+        right = tail - n * length * 0.22
+        notch = c - d * length * 0.22
+        return tip, left, notch, right, d
+
+    def _draw_north_arrow(self, ov, cx, cy, u, pt, angle_degrees):
+        tip, left, notch, right, d = self._north_arrow_points(cx, cy, 5 * u, angle_degrees)
+        ov.add_patch(MplPolygon([tip, left, notch], closed=True, facecolor=INK,
+                                edgecolor=INK, linewidth=0.6))
+        ov.add_patch(MplPolygon([tip, notch, right], closed=True, facecolor='white',
+                                edgecolor=INK, linewidth=0.6))
+        label = tip + d * 1.5 * u
+        ov.text(label[0], label[1], "N", fontsize=pt(1.4 * u), color=INK, ha='center', va='center')
+
+    def _draw_legend(self, ov, x, y, families, u, pt, line_scale):
+        for row, key in enumerate(families):
+            family = FAMILIES[key]
+            top = y + row * 2.6 * u
+            swatch = Rectangle((x, top), 3.2 * u, 1.9 * u, facecolor=family.fill or "white",
+                               edgecolor=ROOM_LINE if not family.hatch else HATCH_LINE,
+                               linewidth=0.5 * line_scale)
+            ov.add_patch(swatch)
+            if family.hatch:
+                ov.add_patch(Rectangle((x, top), 3.2 * u, 1.9 * u, facecolor='none',
+                                       edgecolor=HATCH_LINE, linewidth=0, hatch='////'))
+            ov.text(x + 4.4 * u, top + 0.95 * u, family.label, fontsize=pt(1.3 * u),
+                    color=INK, ha='left', va='center')
+
 
 
 def wkt_for_output(poly):
