@@ -27,7 +27,8 @@ import ifcopenshell
 import ifcopenshell.util.unit
 import pytest
 
-import ifc_processor
+from cli_runner import run_cli
+
 from geometry_engine import IFCGeometryProcessor, representation_face_count
 from ifc_processor import (
     space_geometry_settings,
@@ -239,10 +240,7 @@ def test_footprint_only_spaces_produce_outlines(synthetic_ifc):
 
 # ── end to end, through the CLI ──────────────────────────────────────────────
 
-def _run_cli(*args):
-    src = str(ifc_processor.__file__).rsplit("/", 1)[0]
-    return subprocess.run([sys.executable, "extract_floor_plans.py", *args],
-                          cwd=src, capture_output=True, text=True)
+_run_cli = run_cli
 
 
 def test_max_faces_refuses_the_tessellated_wall(tmp_path):

@@ -13,6 +13,7 @@ from ifc_processor import (
     process_storeys_space_only,
     print_ifc_overview,
     StoreySelectionError,
+    ElementSelectionError,
 )
 
 
@@ -116,8 +117,9 @@ def process_ifc_file(ifc_path, context):
             process_storeys_space_only(context)
         else:
             process_storeys(context)
-    except StoreySelectionError:
-        # The user asked for storeys that do not exist. That is not a per-file
+    except (StoreySelectionError, ElementSelectionError):
+        # The user asked for storeys that do not exist, or gave a --filter /
+        # --exclude-* value that cannot be honoured. That is not a per-file
         # processing failure to log and move past - the whole run is wrong.
         raise
     except Exception as e:
@@ -193,7 +195,17 @@ Run this script by its path, as above - it is not installed as a command.
                            "to a height that does; the run reports when that happens.")
     what.add_argument("--naming-conversion", type=str, default=None, metavar="CSV",
                       help="CSV mapping room names to English. Format: original,english")
-    what.add_argument("--filter", help="Filter expression for IfcOpenShell")
+    what.add_argument("--filter", metavar="EXPR",
+                      help="IfcOpenShell selector expression; only matching elements are "
+                           "read, rooms included. Example: --filter \"IfcProduct, ! "
+                           "IfcBuildingElementProxy\". An expression matching nothing is "
+                           "an error.")
+    what.add_argument("--exclude-types", nargs='+', default=None, metavar="TYPE",
+                      help="Leave out these IFC classes, subtypes included "
+                           "(e.g. IfcBuildingElementProxy). Applies to images and CSV")
+    what.add_argument("--exclude-names", nargs='+', default=None, metavar="TEXT",
+                      help="Leave out elements whose Name or ObjectType contains any of "
+                           "these (case-insensitive), e.g. --exclude-names clash")
 
     look = parser.add_argument_group(
         "how the image looks",
@@ -223,8 +235,6 @@ Run this script by its path, as above - it is not installed as a command.
                        help="Skip elements whose representation declares more faces than this. "
                             "Off by default: it trades completeness for speed, and a handful of "
                             "highly tessellated elements can be most of a run's time")
-    speed.add_argument("--tolerance", type=float, default=1e-6,
-                       help="Geometric tolerance")
 
     args = parser.parse_args()
 
@@ -252,6 +262,8 @@ Run this script by its path, as above - it is not installed as a command.
         "engine": ShapelyTrimeshEngine(),
         "filter_fn": space_filter() if args.space_only else default_filter(),
         "filter": args.filter,
+        "exclude_types": args.exclude_types,
+        "exclude_names": args.exclude_names,
         "style": args.style,
         "max_elements": args.max_elements,
         "naming_conversion": naming_conversion,
@@ -284,7 +296,7 @@ Run this script by its path, as above - it is not installed as a command.
     for ifc_path in ifc_paths:
         try:
             process_ifc_file(ifc_path, context)
-        except StoreySelectionError as exc:
+        except (StoreySelectionError, ElementSelectionError) as exc:
             print(f"\n❌ {exc}")
             return 2
 

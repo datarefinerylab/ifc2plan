@@ -29,7 +29,9 @@ class ShapelyTrimeshEngine(GeometryEngine):
     """Geometry engine using Shapely for 2D and Trimesh for 3D operations"""
 
     def __init__(self):
-        self.tolerance = 1e-6
+        # Minimum polygon area in square metres: smaller slivers are dropped.
+        # An area, not a length.
+        self.min_area = 1e-6
         self.reset_stats()
 
     def reset_stats(self):
@@ -201,7 +203,7 @@ class ShapelyTrimeshEngine(GeometryEngine):
             return []
 
         parts = list(poly.geoms) if isinstance(poly, MultiPolygon) else [poly]
-        return [p for p in parts if isinstance(p, Polygon) and p.area > self.tolerance]
+        return [p for p in parts if isinstance(p, Polygon) and p.area > self.min_area]
 
     def _assemble_with_holes(self, rings: List[Polygon]) -> List[Polygon]:
         """
@@ -258,7 +260,7 @@ class ShapelyTrimeshEngine(GeometryEngine):
                 poly = poly.buffer(0)
             result.extend(
                 p for p in (poly.geoms if isinstance(poly, MultiPolygon) else [poly])
-                if isinstance(p, Polygon) and p.area > self.tolerance
+                if isinstance(p, Polygon) and p.area > self.min_area
             )
 
         return result
@@ -282,7 +284,7 @@ class ShapelyTrimeshEngine(GeometryEngine):
         for poly in polygons:
             if poly is None or poly.is_empty or not poly.is_valid:
                 continue
-            if poly.area <= self.tolerance:
+            if poly.area <= self.min_area:
                 continue
 
             # Mesh triangulation leaves vertices sitting exactly on the segment

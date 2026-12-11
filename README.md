@@ -131,7 +131,9 @@ The four most useful ones, up top; everything else follows.
 | `--space-only` | Draw only the rooms, leaving out walls, doors, and everything else | off |
 | `--section-offset` | How high above each floor to cut, in meters | `1.5` |
 | `--naming-conversion` | CSV that translates room names — see [Room names](#room-names) | none |
-| `--filter` | Advanced: an IfcOpenShell filter expression restricting which elements are read | none |
+| `--filter` | An IfcOpenShell filter expression; only matching elements are read, rooms included. For example `--filter "IfcProduct, ! IfcBuildingElementProxy"`. An expression that matches nothing stops the run | none |
+| `--exclude-types` | Leave out these IFC classes and their subtypes, e.g. `--exclude-types IfcBuildingElementProxy IfcFurnishingElement`. A class the model's schema doesn't have stops the run | none |
+| `--exclude-names` | Leave out elements whose name contains any of these words (case-insensitive), e.g. `--exclude-names clash`. Also checks the element's `ObjectType` | none |
 
 </details>
 
@@ -156,7 +158,6 @@ The four most useful ones, up top; everything else follows.
 | `--max-faces` | Skip unusually detailed elements to save time — see [If a run is slow](#if-a-run-is-slow) | none |
 | `--max-elements` | Stop after this many elements per storey. Useful for a quick trial run on a big file | none |
 | `--slow-element-seconds` | Report any element that takes longer than this to convert | `5.0` |
-| `--tolerance` | Advanced: geometric tolerance passed to the shape engine | `1e-6` |
 
 </details>
 
@@ -254,6 +255,19 @@ The model needs `IfcBuildingStorey` elements — `--overview` will show you whet
 **Rooms aren't colored**
 You need `--colored-spaces` *and* `--naming-conversion`, and the room names in the model
 have to match rows in your CSV.
+
+**Grey squares or quarter-circles that aren't part of the building**
+Some models contain coordination volumes (clash volumes, door-swing objects) stored as
+`IfcBuildingElementProxy`. Nothing but their name tells them apart from real objects, so
+exclude them by name: `--exclude-names clash`. To drop every proxy instead, use
+`--exclude-types IfcBuildingElementProxy`. Each storey reports what was removed:
+
+```
+  excluded 97 element(s): 88 name~'clash', 9 IfcBuildingElementProxy
+```
+
+If a term matches nothing anywhere in the model the run warns you, so a misspelt word
+doesn't pass for a filter that worked.
 
 **It says some conversions failed**
 The run keeps going regardless — a failed element is left out of that floor plan and the

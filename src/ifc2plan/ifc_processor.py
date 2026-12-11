@@ -16,10 +16,9 @@ from shapely.ops import polygonize, unary_union
 import shapely.affinity
 from tqdm import tqdm
 from multiprocessing import Pool, cpu_count
-from functools import partial
 
 from geometry_engine import IFCGeometryProcessor, SLOW_ELEMENT_SECONDS, mesh_unit_correction
-from collections import Counter, defaultdict
+from collections import Counter
 
 
 # ── Room Type Cleaning Rules ─────────────────────────────────────────────────
@@ -320,6 +319,169 @@ def space_filter():
         return el.is_a("IfcSpace") and el.Representation is not None
 
     return fn
+
+
+def _name_haystacks(element):
+    """Lower-cased Name and ObjectType of an element, whichever are set."""
+    return [str(value).lower()
+            for value in (getattr(element, "Name", None),
+                          getattr(element, "ObjectType", None))
+            if value]
+
+
+class ElementSelectionError(ValueError):
+    """
+    A --filter, --exclude-types or --exclude-names value that cannot be honoured:
+    an expression that does not parse, one that matches nothing, or a class name
+    the model's schema does not have. Its own class so the CLI can exit non-zero.
+    """
+
+
+class ElementSelection:
+    """
+    What --filter, --exclude-types and --exclude-names do to a run.
+
+    Built once per model, because the filter expression is evaluated over the whole
+    model and the result is a set of ids to intersect with each storey. Applied per
+    storey through select(), which also reports what was removed - a filter that
+    silently removes nothing is indistinguishable from one that worked.
+    """
+
+    def __init__(self, filter_expr=None, allowed_ids=None, types=(), names=(),
+                 matched_in_model=None):
+        self.filter_expr = filter_expr
+        self.allowed_ids = allowed_ids      # None means no --filter was given
+        self.types = list(types)            # canonical IFC class names
+        self.names = list(names)            # lower-cased substrings
+        self.matched_in_model = matched_in_model or {}
+
+    @property
+    def has_exclusions(self):
+        return bool(self.types or self.names)
+
+    @staticmethod
+    def name_label(text):
+        return f"name~{text!r}"
+
+    def excluded_by(self, element):
+        """The label of the first exclusion term matching this element, or None."""
+        if self.names:
+            haystacks = _name_haystacks(element)
+            for text in self.names:
+                if any(text in haystack for haystack in haystacks):
+                    return self.name_label(text)
+        for ifc_class in self.types:
+            if element.is_a(ifc_class):
+                return ifc_class
+        return None
+
+    def unmatched_terms(self):
+        """Exclusion terms that matched no element anywhere in the model."""
+        return [label for label, count in self.matched_in_model.items() if count == 0]
+
+    def warn_unmatched(self):
+        for label in self.unmatched_terms():
+            flag = "--exclude-names" if label.startswith("name~") else "--exclude-types"
+            print(f"  \u26a0\ufe0f  {flag} term {label} matches no element in the model - "
+                  f"nothing was excluded by it")
+
+    def select(self, elements, base_fn=None):
+        """
+        The elements that survive base_fn, --filter and the exclusions, in order.
+
+        One predicate for all of them, so a caller does not stack three passes. The
+        exclusion counts only cover elements the other two would have kept, so they
+        are the number actually removed by these options.
+        """
+        kept = []
+        excluded = Counter()
+        filtered_out = 0
+        for element in elements:
+            if base_fn is not None and not base_fn(element):
+                continue
+            if self.allowed_ids is not None and element.id() not in self.allowed_ids:
+                filtered_out += 1
+                continue
+            label = self.excluded_by(element)
+            if label is not None:
+                excluded[label] += 1
+                continue
+            kept.append(element)
+
+        if self.allowed_ids is not None:
+            print(f"  --filter removed {filtered_out} element(s) from this storey")
+        if self.has_exclusions:
+            total = sum(excluded.values())
+            detail = ", ".join(f"{n} {label}" for label, n in excluded.most_common())
+            print(f"  excluded {total} element(s)" + (f": {detail}" if detail else ""))
+        return kept
+
+
+def build_element_selection(model, filter_expr=None, exclude_types=None, exclude_names=None):
+    """
+    Validate the three options against the model and evaluate --filter once.
+
+    Raises ElementSelectionError, with one line naming the offending value, for an
+    expression that does not parse, an expression matching no element, or an
+    --exclude-types name the model's schema does not define.
+    """
+    allowed_ids = None
+    if filter_expr:
+        from ifcopenshell.util.selector import filter_elements
+        try:
+            matched = filter_elements(model, filter_expr)
+        except Exception as exc:
+            reason = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
+            raise ElementSelectionError(
+                f"Invalid --filter expression {filter_expr!r}: {reason}") from exc
+        allowed_ids = {el.id() for el in matched if hasattr(el, "id")}
+        if not allowed_ids:
+            raise ElementSelectionError(
+                f"--filter {filter_expr!r} matches no elements in this model")
+        print(f"  --filter {filter_expr!r}: {len(allowed_ids)} element(s) in the model match")
+
+    types = []
+    if exclude_types:
+        schema_name = getattr(model, "schema_identifier", None) or model.schema
+        schema = ifcopenshell.ifcopenshell_wrapper.schema_by_name(schema_name)
+        unknown = []
+        for requested in exclude_types:
+            try:
+                declaration = schema.declaration_by_name(requested)
+            except RuntimeError:
+                declaration = None
+            if declaration is None or not hasattr(declaration, "supertype"):
+                unknown.append(requested)
+            elif declaration.name() not in types:
+                types.append(declaration.name())
+        if unknown:
+            raise ElementSelectionError(
+                f"Unknown IFC class in --exclude-types: {', '.join(unknown)} "
+                f"(not an entity in schema {model.schema})")
+
+    names = []
+    for text in exclude_names or []:
+        if text and text.lower() not in names:
+            names.append(text.lower())
+
+    selection = ElementSelection(filter_expr, allowed_ids, types, names)
+
+    # One pass over the model, so a term that matches nothing can be reported.
+    if types or names:
+        labels = [selection.name_label(text) for text in names] + types
+        selection.matched_in_model = {label: 0 for label in labels}
+        for element in model.by_type("IfcProduct"):
+            if names:
+                haystacks = _name_haystacks(element)
+                for text in names:
+                    if any(text in haystack for haystack in haystacks):
+                        selection.matched_in_model[selection.name_label(text)] += 1
+            for ifc_class in types:
+                if element.is_a(ifc_class):
+                    selection.matched_in_model[ifc_class] += 1
+        selection.warn_unmatched()
+
+    return selection
 
 
 def get_room_type_from_space(space, naming_conversion=None):
@@ -805,7 +967,7 @@ def _memory_budget_bytes():
     return total // 2
 
 
-def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, max_elements=None,
+def get_elements_and_shapes(model, ifc_path, filter_fn=None, max_elements=None,
                             parallel=False, slow_seconds=SLOW_ELEMENT_SECONDS, max_faces=None):
     """
     Extract elements and their geometries from IFC model with optional parallel processing.
@@ -813,8 +975,8 @@ def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, m
     Args:
         model: IFC model
         ifc_path: Path to IFC file (needed for parallel processing)
-        filter_fn: Function to filter elements
-        filter_expr: IFC filter expression
+        filter_fn: Function to filter elements (--filter and the exclusions are
+            applied by the caller, through ElementSelection)
         max_elements: Maximum number of elements to process (for testing)
         parallel: Use parallel processing (default: False - sequential is faster for most cases)
         slow_seconds: Name any element taking longer than this to convert
@@ -824,12 +986,7 @@ def get_elements_and_shapes(model, ifc_path, filter_fn=None, filter_expr=None, m
     Returns:
         Tuple of (elements, meshes)
     """
-    # Get elements to process
-    if filter_expr and hasattr(model, 'by_type'):
-        from ifcopenshell.util.selector import filter_elements
-        elements = filter_elements(model, filter_expr)
-    else:
-        elements = model.by_type("IfcProduct")
+    elements = model.by_type("IfcProduct")
 
     # Filter elements
     if filter_fn:
@@ -1061,6 +1218,11 @@ def process_storeys(context):
         print(f"Processing {len(selected)} of {len(storeys)} storeys: "
               f"{', '.join(str(index) for index in indices)}")
 
+    # Validated and evaluated once per model, before any storey is cut.
+    selection = build_element_selection(
+        model, context.get("filter"), context.get("exclude_types"),
+        context.get("exclude_names"))
+
     processor = IFCGeometryProcessor(context['engine'])
     space_settings = space_geometry_settings()
     # Measured once for the whole run. The mesh path applies its own copy of this
@@ -1088,10 +1250,9 @@ def process_storeys(context):
         # Get elements for THIS storey only
         storey_elements = storey_decomposition(s0)
 
-        # Filter elements by type
+        # Filter elements by type, --filter and the exclusions, as one predicate
         filter_fn = context.get("filter_fn")
-        if filter_fn:
-            storey_elements = [el for el in storey_elements if filter_fn(el)]
+        storey_elements = selection.select(storey_elements, filter_fn)
 
         print(f"Found {len(storey_elements)} elements in this storey")
 
@@ -1267,6 +1428,11 @@ def process_storeys_space_only(context):
         print(f"Processing {len(selected)} of {len(storeys)} storeys: "
               f"{', '.join(str(index) for index in indices)}")
 
+    # Validated and evaluated once per model, before any storey is cut.
+    selection = build_element_selection(
+        model, context.get("filter"), context.get("exclude_types"),
+        context.get("exclude_names"))
+
     # Setup geometry settings ONCE (moved outside loop - OPTIMIZATION)
     settings = space_geometry_settings()
     # This path builds no meshes at all, so it is the only place the correction
@@ -1282,7 +1448,7 @@ def process_storeys_space_only(context):
 
         # Get all spaces in this storey
         storey_elements = storey_decomposition(s0)
-        spaces = [el for el in storey_elements if el.is_a("IfcSpace")]
+        spaces = selection.select([el for el in storey_elements if el.is_a("IfcSpace")])
 
         print(f"  Found {len(spaces)} IfcSpace elements")
 

@@ -93,11 +93,19 @@ class TestWorkerOpensModelOnce:
 
 
 class TestWorkerCount:
-    def test_at_least_one_worker(self, tmp_path):
+    def test_at_least_one_worker(self, tmp_path, monkeypatch):
         """A model larger than the whole memory budget must not yield 0 workers."""
         huge = tmp_path / "huge.ifc"
         huge.write_bytes(b"x")
-        os.truncate(huge, 500 * 1024 ** 3)  # sparse; never read
+        # Fake the size rather than truncating a real file to 500 GiB: that is
+        # sparse on Linux but fully allocated on NTFS, and it filled a Windows disk.
+        real_getsize = os.path.getsize
+        monkeypatch.setattr(
+            ifc_processor.os.path, "getsize",
+            lambda p: 500 * 1024 ** 3 if str(p) == str(huge) else real_getsize(p))
+        # A known budget, far below the model's footprint. The real one is None
+        # wherever it cannot be read (Windows), which returns all cores instead.
+        monkeypatch.setattr(ifc_processor, "_memory_budget_bytes", lambda: 16 * 1024 ** 3)
 
         assert _worker_count(str(huge)) == 1
 

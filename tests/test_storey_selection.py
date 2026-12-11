@@ -6,12 +6,11 @@ get cut, so a silent misread here means a run that quietly produces the wrong
 building. Every accepted form is pinned, and so is the refusal to guess.
 """
 
-import subprocess
-import sys
 
 import pytest
 
-import ifc_processor
+from cli_runner import run_cli
+
 from ifc_processor import (
     StoreySelectionError,
     format_storey_table,
@@ -171,10 +170,7 @@ def test_table_handles_no_storeys():
 
 # ── exit codes ───────────────────────────────────────────────────────────────
 
-def _run_cli(*args):
-    src = str(ifc_processor.__file__).rsplit("/", 1)[0]
-    return subprocess.run([sys.executable, "extract_floor_plans.py", *args],
-                          cwd=src, capture_output=True, text=True)
+_run_cli = run_cli
 
 
 @pytest.mark.example
