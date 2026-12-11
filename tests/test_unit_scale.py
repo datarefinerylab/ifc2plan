@@ -121,8 +121,10 @@ def test_a_second_context_is_what_breaks_unit_conversion():
     """
     settings = space_geometry_settings()
 
-    baseline, _ = space_outline_polygon(
-        ifcopenshell.open(str(PCERT)).by_type("IfcSpace")[0], settings)
+    # Held in a name: an entity does not keep its file alive on ifcopenshell 0.9,
+    # so a temporary model is freed under create_shape and the interpreter dies.
+    plain = ifcopenshell.open(str(PCERT))
+    baseline, _ = space_outline_polygon(plain.by_type("IfcSpace")[0], settings)
 
     with_library = ifcopenshell.open(str(PCERT))
     with_library.create_entity("IfcProjectLibrary", GlobalId=ifcopenshell.guid.new())
