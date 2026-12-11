@@ -68,8 +68,7 @@ Good issue hygiene here, given there are no tests:
 - **Definition of done is an observable output**, not "code is fixed". e.g. *"every IfcDoor polygon in `02 tweede verdieping_floor_plan.csv` has exactly 5 WKT coordinate pairs (4 corners + closure)"*.
 - **Output filenames come from the storey name, not an index.** The output directory is
   `{--output}/{ifc file stem}` (`extract_floor_plans.py:51`) and the formatters append
-  `{storey name}_floor_plan.csv` (`formatters.py:555`) or `_floor_plan{style}.png`
-  (`formatters.py:370`). So real paths contain spaces —
+  `{storey name}_floor_plan.csv` (`formatters.py:555`) or `_floor_plan.png` (`_floor_plan_architectural.png` / `_floor_plan_presentation.png` with `--both`). So real paths contain spaces —
   `output/IFC Schependomlaan/02 tweede verdieping_floor_plan.csv`. Quote them.
 - **Attach the evidence.** `gh issue create … ` then drag the bad PNG into the web UI, or reference the output path.
 

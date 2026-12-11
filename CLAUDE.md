@@ -61,7 +61,7 @@ Research tool; outputs feed downstream ML / analysis work and a planned publicat
 | `src/ifc2plan/extract_floor_plans.py` | CLI entry point: argparse, builds the `context` dict, loops over IFC files |
 | `src/ifc2plan/ifc_processor.py` | IFC loading, storey iteration, section-height calc, element filters, room-type lookup, mesh extraction |
 | `src/ifc2plan/geometry_engine.py` | `ShapelyTrimeshEngine`: mesh↔plane intersection, polygon validation/merging; inline `test_geometry_engine()` |
-| `src/ifc2plan/formatters.py` | `FloorPlanImageFormatter` (4 styles, legends, scale bar, north arrow), `FloorWKTFormatter` (CSV/WKT) |
+| `src/ifc2plan/formatters.py` | `FloorPlanImageFormatter` (2 styles: architectural / presentation; room labels, family legend, scale bar, true-north arrow, exact `--width/--height` size), `FloorWKTFormatter` (CSV/WKT) |
 | `naming_conversion.csv` | Room-name mapping (Dutch → English), `original,english` |
 
 Data flow: `IFC → ifcopenshell.geom.create_shape → trimesh.Trimesh → mesh.section(z=section_height) → Shapely polygons → formatters`.
@@ -97,7 +97,7 @@ itself and the imports resolve. Running from the repo root is fine:
 ```bash
 python src/ifc2plan/extract_floor_plans.py "examples/data/Shependomlaan/IFC Schependomlaan.ifc" --overview
 python src/ifc2plan/extract_floor_plans.py "examples/data/Shependomlaan/IFC Schependomlaan.ifc" \
-  --storey 0 --formatter image wkt --colored-spaces \
+  --storey 0 --formatter image wkt --style presentation \
   --naming-conversion naming_conversion.csv --output output
 ```
 
