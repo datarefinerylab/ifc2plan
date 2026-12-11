@@ -86,9 +86,9 @@ class TestWorkerOpensModelOnce:
         assert returned_id == element_id
         assert mesh is not None, "a wall with a representation should produce a mesh"
 
-        slow, face_skipped, failed = diagnostics
-        assert slow == [] and face_skipped == [] and failed == [], (
-            "an ordinary wall is neither slow, oversized, nor a failed conversion"
+        slow, failed = diagnostics
+        assert slow == [] and failed == [], (
+            "an ordinary wall is neither slow nor a failed conversion"
         )
 
 
@@ -126,7 +126,7 @@ class TestWorkerCount:
         budget = _memory_budget_bytes()
         if budget is None:
             pytest.skip("cannot determine physical memory on this platform")
-        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        total = ifc_processor._physical_memory_bytes()
         assert 0 < budget < total
 
 

@@ -243,34 +243,15 @@ def test_footprint_only_spaces_produce_outlines(synthetic_ifc):
 _run_cli = run_cli
 
 
-def test_max_faces_refuses_the_tessellated_wall(tmp_path):
+def test_the_tessellated_wall_converts(tmp_path):
     """
-    --max-faces having something real to refuse, which is the end-to-end half of #20.
-
-    Before this fixture the threshold could only be tested against IFC2X3 breps or
-    against stubs, so the branch that reads the body type every real model uses was
-    never exercised by a run. The gap between 6 faces and 3,456 is wide enough that
-    the threshold is unambiguous.
+    The over-tessellated wall (3,456 faces) converts like any other: all four walls
+    of storey 0 come out valid.
     """
-    result = _run_cli(str(SYNTHETIC_MODEL), "-s", "0", "--max-faces", "1000",
+    result = _run_cli(str(SYNTHETIC_MODEL), "-s", "0",
                       "--formatter", "wkt", "-o", str(tmp_path))
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert f"{TESSELLATED_FACES:,} faces" in result.stdout, (
-        f"the tessellated wall was not reported as skipped:\n{result.stdout}")
-    assert "Skipped (over --max-faces): 1" in result.stdout
-
-
-def test_max_faces_above_the_ceiling_converts_everything(tmp_path):
-    """
-    The other side of the threshold, so the test above cannot pass by never
-    converting anything. Same model, same storey, ceiling raised past the wall.
-    """
-    result = _run_cli(str(SYNTHETIC_MODEL), "-s", "0", "--max-faces", "10000",
-                      "--formatter", "wkt", "-o", str(tmp_path))
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "Skipped (over --max-faces)" not in result.stdout
     assert "Valid geometries: 4" in result.stdout
 
 
