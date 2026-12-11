@@ -134,6 +134,7 @@ The four most useful ones, up top; everything else follows.
 | `--filter` | An IfcOpenShell filter expression; only matching elements are read, rooms included. For example `--filter "IfcProduct, ! IfcBuildingElementProxy"`. An expression that matches nothing stops the run | none |
 | `--exclude-types` | Leave out these IFC classes and their subtypes, e.g. `--exclude-types IfcBuildingElementProxy IfcFurnishingElement`. A class the model's schema doesn't have stops the run | none |
 | `--exclude-names` | Leave out elements whose name contains any of these words (case-insensitive), e.g. `--exclude-names clash`. Also checks the element's `ObjectType` | none |
+| `--opening-boxes` | Draw every door and window as a simple box, taken from the wall opening it fills (fast), or from a box around its own cut if it fills none. See [If a run is slow](#if-a-run-is-slow) | off |
 
 </details>
 
@@ -155,8 +156,6 @@ The four most useful ones, up top; everything else follows.
 | Option | What it does | Default |
 |--------|--------------|---------|
 | `--parallel` | Use several processor cores at once | off |
-| `--max-faces` | Skip unusually detailed elements to save time — see [If a run is slow](#if-a-run-is-slow) | none |
-| `--max-elements` | Stop after this many elements per storey. Useful for a quick trial run on a big file | none |
 | `--slow-element-seconds` | Report any element that takes longer than this to convert | `5.0` |
 
 </details>
@@ -285,7 +284,7 @@ shape attached, so there is nothing for a floor plan to cut through.
 
 **It ran out of memory**
 A model takes roughly six times its file size in memory, so a 200 MB file wants about
-1.2 GB. Do one storey at a time, or use `--max-elements` to cap the work. `--parallel` is
+1.2 GB. Do one storey at a time with `--storey`. `--parallel` is
 faster but holds one copy of the model per core, so it needs more memory, not less.
 
 **It's taking forever** — see below.
@@ -303,28 +302,21 @@ ifc2plan names them as it goes and lists them at the end of each storey:
          86.5s  IfcCovering #504259 '47_GM_waterslag' (26,011 faces)
 ```
 
-If you don't need those elements, `--max-faces` skips them. On the storey above,
-`--max-faces 12000` cut the drawing step from **162 seconds to 5.6** and left out exactly
-those four elements.
+Skip them with `--exclude-names` (a piece of the name, e.g. `--exclude-names waterslag`) or
+`--exclude-types` (an IFC class, e.g. `--exclude-types IfcCovering`). On the storey above,
+leaving out those four cut the drawing step from **162 seconds to 5.6**. Read the report
+first: face counts only roughly predict cost, so the elements to drop are the ones it names.
 
-**Read the report before choosing a number.** Face count only roughly predicts cost: in the
-same model a 10,239-face door converted in 0.66 s while a 15,736-face covering took 23 s.
-Set the limit too low and you lose geometry without saving time. This is why the option is
-off by default — it changes what ends up in your drawing.
+Doors and windows are often the detailed ones (leaf, frame, glazing, hardware). If a plan
+only needs where they are, `--opening-boxes` draws each as a plain box: a door that fills a
+wall opening is drawn from that opening and its own geometry is never converted, and any
+other is cut and replaced by the rectangle around its cut. The rows keep the door's own
+type and name, and each storey reports how many boxes came from openings and how many from
+the element itself.
 
-<details>
-<summary>Which elements does <code>--max-faces</code> actually count?</summary>
-
-Face counts are read from the model's own representation data, covering tessellated bodies
-(`IfcPolygonalFaceSet`, `IfcTriangulatedFaceSet`), brep solids (`IfcFacetedBrep` and the
-rest of the `IfcManifoldSolidBrep` family), surface models, and mapped items wrapping any
-of those.
-
-Anything else counts as zero and is therefore never skipped — an unfamiliar body type makes
-the flag do less, never more. Swept solids such as `IfcExtrudedAreaSolid` declare no face
-count at all, so they are always converted.
-
-</details>
+Before a long run, try one storey with `--storey` to see what is slow. The one-off unit
+check at the start of a run (`Unit check: ... (N s)`) is reported separately and is never
+counted as a slow element.
 
 ## License
 

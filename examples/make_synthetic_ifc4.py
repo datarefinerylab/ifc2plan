@@ -25,8 +25,8 @@ did not catch, which made --max-faces silently inert on that whole schema.
 
 What this file is shaped to reach, none of which any committed model reaches today:
 
-- an `IfcPolygonalFaceSet` body, deliberately over-tessellated, so `--max-faces` has
-  something real to refuse and the threshold is testable end to end
+- an `IfcPolygonalFaceSet` body, deliberately over-tessellated, so face counting
+  (`representation_face_count`, shown in the slow-element report) is tested end to end
 - an `IfcMappedItem` wrapping a tessellation, so `count_items` recurses into one on a
   real file (the mapped items in the open-access models wrap extruded solids)
 - two storeys at different elevations, so section-height selection has a choice to make
@@ -52,7 +52,7 @@ FILENAME = "synthetic-ifc4.ifc"
 
 # Subdivisions per box side. The tessellated wall is 6 * TESSELLATED**2 faces; the
 # rest are plain 6-face boxes. 24 puts the fixture in the hundreds of KB the issue
-# asked for and leaves a wide, unambiguous gap for a --max-faces threshold to sit in.
+# asked for and leaves a wide, unambiguous gap between the two face counts.
 TESSELLATED = 24
 
 # GlobalIds are part of the file's bytes, so a random one per run would make the
@@ -256,7 +256,7 @@ def build():
                         RelatingStructure=storey, RelatedElements=list(elements))
 
     # Ground floor: one wall over-tessellated, the rest plain. The gap between 6 faces
-    # and 3,456 is what makes a --max-faces threshold unambiguous.
+    # and 3,456 is what makes the face counts unambiguous to assert on.
     ground = []
     for i, (name, corner, footprint) in enumerate(ROOM):
         subdivisions = TESSELLATED if i == 0 else 1
