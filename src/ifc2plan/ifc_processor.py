@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import sys
@@ -94,6 +95,50 @@ def clean_room_type(room_type: str, translated: bool = False) -> str:
     if stripped.startswith("remaining_"):
         return stripped
     return "remaining_" + stripped
+
+
+
+# ── True north ───────────────────────────────────────────────────────────────
+
+def read_true_north(model):
+    """
+    The model's TrueNorth as a unit (x, y) in plan coordinates, or None.
+
+    IFC keeps it on the IfcGeometricRepresentationContext whose ContextType is
+    'Model' (sub-contexts inherit it). A model without one has +Y as north, which
+    is also what a plan drawn with +Y up shows, so None needs no correction.
+    """
+    for context in model.by_type("IfcGeometricRepresentationContext"):
+        if context.is_a("IfcGeometricRepresentationSubContext"):
+            continue
+        if context.ContextType != "Model" or context.TrueNorth is None:
+            continue
+        ratios = context.TrueNorth.DirectionRatios
+        if len(ratios) < 2:
+            continue
+        x, y = float(ratios[0]), float(ratios[1])
+        length = (x * x + y * y) ** 0.5
+        if length == 0:
+            continue
+        return (x / length, y / length)
+    return None
+
+
+def report_true_north(model, context):
+    """
+    Store the model's true north on the run context for the formatters, and say
+    so once when the plan's +Y is not north.
+    """
+    true_north = read_true_north(model)
+    context["true_north"] = true_north
+    if true_north is None:
+        return
+    angle = math.degrees(math.atan2(true_north[0], true_north[1]))
+    if abs(angle) < 0.01:
+        return
+    sense = "clockwise" if angle > 0 else "counter-clockwise"
+    print(f"  Plan +Y is not north: true north is {abs(angle):.1f}° {sense} from the top "
+          f"of the plan; the north arrow shows it")
 
 
 def progress(iterable, desc, total=None, leave=True):
@@ -1295,6 +1340,7 @@ def process_storeys(context):
 
     model = ifcopenshell.open(context["ifc_path"])
     ifc_path = context["ifc_path"]
+    report_true_north(model, context)
 
     print("Loading building storeys...")
     storeys = list(model.by_type("IfcBuildingStorey"))
@@ -1552,6 +1598,7 @@ def process_storeys_space_only(context):
     """
 
     model = ifcopenshell.open(context["ifc_path"])
+    report_true_north(model, context)
     print("Loading IfcSpace elements only...")
 
     # Get configuration

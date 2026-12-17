@@ -62,8 +62,7 @@ def print_run_plan(args, ifc_paths, selected_formatters):
     outputs = ", ".join(selected_formatters)
     if "image" in selected_formatters:
         outputs += f" ({args.style}"
-        outputs += ", coloured + b&w)" if args.both else (
-            ", coloured)" if args.colored_spaces else ", black & white)")
+        outputs += ", architectural + presentation)" if args.both else ")"
 
     print()
     print(f"  model      {model}")
@@ -159,9 +158,9 @@ Selecting storeys (-s/--storey):
   -s begane       any storey whose name contains this text
   -s all          every storey (the default)
 
-Rooms only, with English room names and colour:
+Rooms only, with English room names, coloured by function:
   python src/ifc2plan/extract_floor_plans.py "examples/data/Shependomlaan/IFC Schependomlaan.ifc" \\
-      --space-only --naming-conversion naming_conversion.csv --colored-spaces -f image
+      --space-only --naming-conversion naming_conversion.csv --style presentation -f image
 
 Run this script by its path, as above - it is not installed as a command.
         """
@@ -221,14 +220,19 @@ Run this script by its path, as above - it is not installed as a command.
     look = parser.add_argument_group(
         "how the image looks",
         "Ignored unless -f includes 'image'.")
-    look.add_argument("--style", choices=["professional", "minimal", "colorful", "technical"],
-                      default="professional", help="Visual style theme (default: professional)")
-    look.add_argument("--colored-spaces", action="store_true",
-                      help="Colour rooms by type (default: black & white)")
+    look.add_argument("--style", choices=["architectural", "presentation"],
+                      default="architectural",
+                      help="architectural: how architects draw a plan - solid walls, framed "
+                           "doors, room names (default). presentation: the same drawing with "
+                           "rooms filled by function and a legend; wants --naming-conversion")
     look.add_argument("--both", action="store_true",
-                      help="Write both the coloured and the black & white version")
-    look.add_argument("--width", type=int, default=2048, help="Image width in pixels")
-    look.add_argument("--height", type=int, default=2048, help="Image height in pixels")
+                      help="Write both styles for each storey, as <storey>_floor_plan_"
+                           "architectural.png and <storey>_floor_plan_presentation.png")
+    look.add_argument("--width", type=int, default=None, metavar="PX",
+                      help="Image width in pixels. Give --width and --height for an exact "
+                           "size (default: sized from the plan, long side 4000 px)")
+    look.add_argument("--height", type=int, default=None, metavar="PX",
+                      help="Image height in pixels (see --width)")
 
     speed = parser.add_argument_group(
         "speed and troubleshooting",
@@ -242,6 +246,9 @@ Run this script by its path, as above - it is not installed as a command.
                             f"(default: {SLOW_ELEMENT_SECONDS})")
 
     args = parser.parse_args()
+    for flag in ("width", "height"):
+        if getattr(args, flag) is not None and getattr(args, flag) < 1:
+            parser.error(f"--{flag} must be a positive number of pixels")
 
     # Handle overview mode - just show file info and exit
     if args.overview:
@@ -271,8 +278,9 @@ Run this script by its path, as above - it is not installed as a command.
         "exclude_names": args.exclude_names,
         "style": args.style,
         "naming_conversion": naming_conversion,
-        "colored_spaces": args.colored_spaces,
         "both": args.both,
+        "width": args.width,
+        "height": args.height,
         "parallel": args.parallel,  # Opt-in parallel processing
         "storey_selection": args.storey,  # index / list / range / name / all
         "written_files": [],

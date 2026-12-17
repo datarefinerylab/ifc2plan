@@ -10,12 +10,12 @@ you can analyze.**
 For each storey of a model, ifc2plan cuts a horizontal section through the building and
 writes:
 
-- a **floor plan image** (PNG), in one of four drawing styles, optionally colored by room type
+- a **floor plan image** (PNG), in one of two drawing styles (architectural, or presentation with rooms colored by function)
 - a **CSV table**, one row per wall, door, room and so on, with its outline as geometry you can measure, count, or load into other tools
 
 <p align="center">
-  <a href="assets/professional_colored.png">
-    <img src="assets/professional_colored.png" width="620"
+  <a href="assets/presentation.png">
+    <img src="assets/presentation.png" width="620"
          alt="Floor plan of the ground floor of the bundled example model, with rooms colored by type">
   </a>
 </p>
@@ -79,12 +79,12 @@ python src/ifc2plan/extract_floor_plans.py "examples/data/Shependomlaan/IFC Sche
   --storey 1 --formatter image
 ```
 
-**4. Draw it with rooms colored by type, and get the data too.** This is the drawing at
+**4. Draw it with rooms colored by function, and get the data too.** This is the drawing at
 the top of this page — image and CSV together, in one run.
 
 ```bash
 python src/ifc2plan/extract_floor_plans.py "examples/data/Shependomlaan/IFC Schependomlaan.ifc" \
-  --storey 1 --formatter image wkt --colored-spaces \
+  --storey 1 --formatter image wkt --style presentation \
   --naming-conversion naming_conversion.csv
 ```
 
@@ -143,10 +143,9 @@ The four most useful ones, up top; everything else follows.
 
 | Option | What it does | Default |
 |--------|--------------|---------|
-| `--style` | Look of the drawing: `professional`, `minimal`, `colorful`, `technical` | `professional` |
-| `--colored-spaces` | Give each room type its own color (needs `--naming-conversion`) | off |
-| `--both` | Write a colored *and* a black & white version | off |
-| `--width`, `--height` | Image size in pixels | `2048` |
+| `--style` | Look of the drawing: `architectural` or `presentation` (rooms colored by function, with a legend; needs `--naming-conversion`) | `architectural` |
+| `--both` | Write both styles for each storey, suffixed `_architectural` and `_presentation` | off |
+| `--width`, `--height` | Exact image size in pixels (give both). Without them the size follows the plan's shape, long side 4000 px | automatic |
 
 </details>
 
@@ -172,11 +171,11 @@ output/
     └── 00 begane grond_floor_plan.csv   # the data
 ```
 
-With `--both` you get two drawings per storey instead of one, marked `_colored` and `_bw`:
+With `--both` you get two drawings per storey instead of one, marked `_architectural` and `_presentation`:
 
 ```
-    ├── 00 begane grond_floor_plan_colored.png
-    └── 00 begane grond_floor_plan_bw.png
+    ├── 00 begane grond_floor_plan_architectural.png
+    └── 00 begane grond_floor_plan_presentation.png
 ```
 
 Each row of the CSV is one element, with these columns:
@@ -212,33 +211,27 @@ row still appear in the output — you'll see them under their original name in 
 
 ## Drawing styles
 
+Plans are drawn the way architects draw them: white paper, no axes or grid, cut walls and
+columns as solid black *poché*, doors and windows as framed gaps in it, and each room named
+in place. Names that do not fit inside their room are left off rather than squeezed in.
+Every drawing carries the storey name, a scale bar and a north arrow that follows the
+model's `TrueNorth` (so it points up only when the plan's +Y really is north).
+
 | `--style` | Looks like |
 |-----------|------------|
-| `professional` *(default)* | Clean architectural drawing with subtle fills |
-| `minimal` | Black and white; rooms separated by shades of gray |
-| `colorful` | Bright and saturated, for slides and posters |
-| `technical` | Outlines only, no fills, like a drafting sheet. Room coloring does not apply |
+| `architectural` *(default)* | Line work only: poché walls, framed doors and windows, thin grey outlines for furniture, stairs and railings, room names |
+| `presentation` | The same drawing with rooms filled by function — wet, day / living, sleeping, outdoor, circulation, service (hatched) — and a legend. Needs `--naming-conversion` to know what each room is |
 
-Every style can be combined with `--colored-spaces` except `technical`.
+Use `--both` to write both styles for every storey.
 
-<details>
-<summary>📸 Compare the styles</summary>
+**Architectural** — the default.
+![Architectural floor plan example](assets/architectural.png)
 
-All three are the ground floor of the bundled model, so you can reproduce any of them by
-swapping the `--style` and `--colored-spaces` settings.
+**Presentation** — rooms filled by function, with a legend.
+![Presentation floor plan example](assets/presentation.png)
 
-**Professional** — the default. Rooms share one fill; doors and windows are picked out in
-color.
-![Professional floor plan example](assets/professional.png)
-
-**Professional with `--colored-spaces`** — each room type gets its own color and a legend
-entry.
-![Colored floor plan example](assets/professional_colored.png)
-
-**Technical** — outlines only, like a drafting sheet.
-![Technical floor plan example](assets/technical.png)
-
-</details>
+Both are the ground floor of the bundled model:
+`--storey 1 --naming-conversion naming_conversion.csv`, with `--style presentation` for the second.
 
 ## Troubleshooting
 
@@ -252,8 +245,9 @@ Add `--formatter image`. On its own, the tool writes CSV only.
 The model needs `IfcBuildingStorey` elements — `--overview` will show you whether it has any.
 
 **Rooms aren't colored**
-You need `--colored-spaces` *and* `--naming-conversion`, and the room names in the model
-have to match rows in your CSV.
+You need `--style presentation` *and* `--naming-conversion`, and the room names in the model
+have to match rows in your CSV. Rooms whose type is not in a function family stay white and
+are listed as "Unclassified" in the legend.
 
 **Grey squares or quarter-circles that aren't part of the building**
 Some models contain coordination volumes (clash volumes, door-swing objects) stored as
