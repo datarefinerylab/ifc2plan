@@ -298,7 +298,10 @@ class FloorPlanImageFormatter(Formatter):
         pt = lambda px: px * 72.0 / dpi                           # noqa: E731
         line_scale = min(1.5, max(0.4, max(width, height) / 4000.0))
 
-        fig = Figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor='white')
+        # Older matplotlib (3.9.4, the Python 3.9 pin) truncates inches * dpi where newer
+        # rounds, and 1001 / 300 * 300 is 1000.999…; a sliver of a pixel suits both.
+        figsize = ((width + 1e-6) / dpi, (height + 1e-6) / dpi)
+        fig = Figure(figsize=figsize, dpi=dpi, facecolor='white')
         canvas = FigureCanvasAgg(fig)
 
         # Data axes: fills the whole image, so data -> pixel is a plain scale.
