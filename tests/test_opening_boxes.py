@@ -9,15 +9,21 @@ an opening is never converted at all; one that does not is cut and boxed.
 Run on a committed open-access model whose doors and windows all fill openings.
 """
 
+from collections import Counter
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 import ifcopenshell
 import ifcopenshell.geom
-from shapely.geometry import Polygon
+from shapely import wkt
+from shapely.affinity import rotate
+from shapely.geometry import Point, Polygon
+from shapely.ops import unary_union
 
 import ifc_processor
-from conftest import OPEN_DIR
+from cli_runner import run_cli
+from conftest import EXAMPLE_MODEL, OPEN_DIR
 from geometry_engine import ShapelyTrimeshEngine
 from ifc_processor import default_filter, process_storeys
 
@@ -151,3 +157,61 @@ def test_nothing_reaching_the_plane_gives_no_box():
                        reach={"opening": (0, 1), "door": (0, 1)})
 
     assert ifc_processor.opening_box_polygons(door, processor, None, height=2.0) == ([], None)
+
+
+# ── always four corners ──────────────────────────────────────────────────────
+# Reported by a user: the CSV still held windows with 14-23 corners. An opening is
+# modelled with its reveals and lips, and FZK above has only plain rectangles, so
+# these run on the committed models whose openings are not.
+
+@pytest.mark.parametrize("model", [
+    pytest.param(EXAMPLE_MODEL, marks=pytest.mark.example, id="schependomlaan"),
+    pytest.param(OPEN_DIR / "AC-20-Smiley-West-10-Bldg.ifc", id="smiley-west"),
+])
+def test_every_door_and_window_in_the_csv_has_four_corners(model, tmp_path):
+    result = run_cli(model, "--opening-boxes", "-f", "wkt", "-o", tmp_path)
+    assert result.returncode == 0, result.stderr
+
+    boxes = []
+    for path in tmp_path.glob("*/*.csv"):
+        table = pd.read_csv(path)
+        boxes += list(table[table["type"].isin(["IfcDoor", "IfcWindow"])]["geometry"])
+    assert len(boxes) > 100, "too few doors and windows; the check would be vacuous"
+
+    corners = Counter(len(wkt.loads(text).exterior.coords) - 1 for text in boxes)
+    assert set(corners) == {4}
+
+
+def boxes_from_opening(cut):
+    door = stand_in("door", stand_in("opening"))
+    processor = Meshes(cut_table(opening=[cut]), reach={"opening": (0, 3)})
+    polygons, source = ifc_processor.opening_box_polygons(door, processor, None, height=1.0)
+    assert source == "opening"
+    return polygons
+
+
+def test_an_opening_with_lips_becomes_the_rectangle_around_it():
+    lipped = Polygon([(0, 0), (2, 0), (2, .3), (1.95, .3), (1.95, .35), (.05, .35), (.05, .3), (0, .3)])
+    (only,) = boxes_from_opening(lipped)
+    assert is_four_corner_rectangle(only)
+    assert only.area == pytest.approx(2 * .35)
+
+
+@pytest.mark.parametrize("degrees", [0, 30])
+def test_a_corner_window_is_one_box_per_leg_not_one_over_the_room(degrees):
+    corner = rotate(Polygon([(0, 0), (3, 0), (3, .3), (.3, .3), (.3, 2), (0, 2)]), degrees, origin=(0, 0))
+    inside_the_room = rotate(Point(1.5, 1.0), degrees, origin=(0, 0))
+
+    boxes = boxes_from_opening(corner)
+
+    assert len(boxes) == 2 and all(is_four_corner_rectangle(b) for b in boxes)
+    assert unary_union(boxes).symmetric_difference(corner).area == pytest.approx(0, abs=1e-6)
+    assert not any(b.contains(inside_the_room) for b in boxes)
+
+
+def test_a_short_leg_is_not_cut_into_slivers():
+    """A real corner window whose 0.3 m leg has lips nearly as big as the leg itself."""
+    stub = Polygon([(0, .4995), (.14, .5145), (.14, .4695), (.32, .4695), (.32, .34),
+                    (1.386, .34), (1.386, .14), (1.431, .14), (1.416, 0), (0, 0)])
+    boxes = boxes_from_opening(stub)
+    assert len(boxes) == 2 and all(is_four_corner_rectangle(b) for b in boxes)

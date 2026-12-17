@@ -95,6 +95,9 @@ def test_listed_room_types_map_to_their_family(room_type, family):
 DELIBERATELY_UNMAPPED = {
     "not defined", "area", "room", "type",
     "go_logiesfunctie", "go_woonfunctie", "gbo_buitenruimte", "gbo", "vg",
+    # Area zones drawn over the real rooms, and car/bike parking.
+    "corridors zone", "dwellings zone", "technical zone",
+    "parking", "parking garage", "bike parking",
 }
 
 
@@ -169,6 +172,21 @@ def test_every_drawn_label_lies_inside_its_room_and_none_overlap(tmp_path):
             assert not one.intersects(other)
     assert "Storage" in f.last_render["skipped"]
     assert "Corridor" in f.last_render["skipped"]
+
+
+def test_an_area_zone_never_takes_the_label_of_the_room_under_it(tmp_path):
+    """Reported model: living rooms came out labelled "VG", their area zone (#62)."""
+    zone = ("IfcSpace", "z", box(0, 0.5, 9, 5), "VG", "VG 101")
+    living = ("IfcSpace", "a", box(0, 0.5, 6, 5), "livingroom", "woonkamer")
+    bath = ("IfcSpace", "b", box(6.2, 0.5, 9, 5), "bathroom", "badkamer")
+    f = render(tmp_path, rows_for(zone, living, bath))
+    assert sorted(t for t, _ in f.last_render["labelled"]) == ["Bathroom", "Livingroom"]
+
+
+def test_an_unclassified_space_with_no_room_under_it_keeps_its_label(tmp_path):
+    lone = ("IfcSpace", "z", box(0, 0.5, 6, 5), "VG", "VG 101")
+    f = render(tmp_path, rows_for(lone))
+    assert [t for t, _ in f.last_render["labelled"]] == ["VG"]
 
 
 def test_untranslated_room_is_labelled_with_its_original_name(tmp_path):

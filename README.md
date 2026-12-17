@@ -206,8 +206,14 @@ trappenhuis,staircase
 ```
 
 Add your own rows in the same format. Matching ignores capitals. Rooms with no matching
-row still appear in the output — you'll see them under their original name in the
-`room_type_original` column.
+row still appear in the output: their `room_type` starts with `remaining_`, and their name as
+the model spells it is in `room_type_original`. Each storey reports which names are missing:
+
+```
+  Room names: 25 of 29 recognised; not in the naming conversion: mk (3), overloop (1)
+```
+
+One table can serve several projects, so add the missing rows to it rather than starting a new one.
 
 ## Drawing styles
 
@@ -246,8 +252,8 @@ The model needs `IfcBuildingStorey` elements — `--overview` will show you whet
 
 **Rooms aren't colored**
 You need `--style presentation` *and* `--naming-conversion`, and the room names in the model
-have to match rows in your CSV. Rooms whose type is not in a function family stay white and
-are listed as "Unclassified" in the legend.
+have to match rows in your CSV (the `Room names:` line lists those that don't).
+Rooms whose type is not in a function family stay white and are listed as "Unclassified" in the legend.
 
 **Grey squares or quarter-circles that aren't part of the building**
 Some models contain coordination volumes (clash volumes, door-swing objects) stored as
@@ -304,8 +310,9 @@ first: face counts only roughly predict cost, so the elements to drop are the on
 Doors and windows are often the detailed ones (leaf, frame, glazing, hardware). If a plan
 only needs where they are, `--opening-boxes` draws each as a plain box: a door that fills a
 wall opening is drawn from that opening and its own geometry is never converted, and any
-other is cut and replaced by the rectangle around its cut. The rows keep the door's own
-type and name, and each storey reports how many boxes came from openings and how many from
+other is cut and replaced by the rectangle around its cut. Every box has four corners, in the
+image and the CSV alike; a corner window becomes one box per leg, so it has two rows.
+The rows keep the door's own type and name, and each storey reports how many boxes came from openings and how many from
 the element itself.
 
 Before a long run, try one storey with `--storey` to see what is slow. The one-off unit

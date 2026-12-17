@@ -386,6 +386,9 @@ class FloorPlanImageFormatter(Formatter):
         The text is measured as rendered, converted to plan coordinates and has to
         lie wholly inside its room, clear of walls and doors and of every label
         already placed. A name that does not fit is left off, never squeezed in.
+
+        Spaces with no function family may be area zones lying over the real rooms
+        (VG, GBO), so they go last and never print over a classified room (#62).
         """
         self.last_render = {"labelled": [], "skipped": []}
         renderer = canvas.get_renderer()
@@ -396,11 +399,19 @@ class FloorPlanImageFormatter(Formatter):
         placed = []
 
         entries = [(row, parts) for row, parts in rooms if self._label_text(row)]
-        entries.sort(key=lambda e: -sum(p.area for p in e[1]))   # big rooms claim space first
+        def unclassified(row):
+            return room_family(row[3]) == "unmapped"
+
+        classified = [p for row, parts in rooms if not unclassified(row) for p in parts]
+        room_tree = shapely.STRtree(classified) if classified else None
+        # Classified rooms first, and big ones before small.
+        entries.sort(key=lambda e: (unclassified(e[0]), -sum(p.area for p in e[1])))
         for row, parts in entries:
             text = self._label_text(row)
             poly = max(parts, key=lambda p: p.area)
             anchor = poly.representative_point()
+            blockers = [t for t in (tree, room_tree if unclassified(row) else None)
+                        if t is not None]
             candidates = [text]
             if " " in text.strip():
                 words = text.split()
@@ -417,7 +428,7 @@ class FloorPlanImageFormatter(Formatter):
                 padded = label_box.buffer(pad, join_style=2)
                 fits = (poly.contains(padded)
                         and not any(padded.intersects(other) for other in placed)
-                        and not (tree is not None and len(tree.query(padded, predicate='intersects'))))
+                        and not any(len(t.query(padded, predicate='intersects')) for t in blockers))
                 if fits:
                     placed.append(padded)
                     self.last_render["labelled"].append((text, label_box))

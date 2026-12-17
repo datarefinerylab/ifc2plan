@@ -1,4 +1,5 @@
 import argparse
+import difflib
 import glob
 import sys
 from pathlib import Path
@@ -29,19 +30,36 @@ def setup_formatters(context, selected_formatters):
     return formatters
 
 
+class NamingConversionError(ValueError):
+    """The --naming-conversion table cannot be used."""
+
+
 def load_naming_conversion(csv_path):
-    """Load naming conversion from CSV file"""
+    """
+    Load the room-name table: first column the original name, second the English one.
+
+    Raises NamingConversionError when it cannot be read. Carrying on without it
+    would leave every room untranslated in an otherwise normal-looking run (#60).
+    """
+    path = Path(csv_path)
+    if not path.is_file():
+        message = f"--naming-conversion: no such file: {csv_path}"
+        nearby = [p.name for p in path.parent.glob("*.csv")]
+        close = difflib.get_close_matches(path.name, nearby, n=1)
+        if close:
+            message += f"\n   Did you mean {path.with_name(close[0])}?"
+        raise NamingConversionError(message)
+
     try:
-        df = pd.read_csv(csv_path)
-        # Assume CSV has columns: 'original', 'english' or first two columns
-        if len(df.columns) >= 2:
-            return dict(zip(df.iloc[:, 0], df.iloc[:, 1]))
-        else:
-            print(f"Warning: CSV must have at least 2 columns")
-            return {}
-    except Exception as e:
-        print(f"Warning: Could not load naming conversion from {csv_path}: {e}")
-        return {}
+        df = pd.read_csv(path)
+    except (OSError, ValueError) as exc:    # pandas' parser errors are ValueErrors
+        raise NamingConversionError(
+            f"--naming-conversion: could not read {csv_path}: {exc}") from exc
+    if len(df.columns) < 2:
+        raise NamingConversionError(
+            f"--naming-conversion: {csv_path} needs two comma-separated columns, "
+            f"original,english")
+    return dict(zip(df.iloc[:, 0], df.iloc[:, 1]))
 
 
 def print_run_plan(args, ifc_paths, selected_formatters):
@@ -212,7 +230,8 @@ Run this script by its path, as above - it is not installed as a command.
                            "these (case-insensitive), e.g. --exclude-names clash")
 
     what.add_argument("--opening-boxes", action="store_true",
-                      help="Draw every door and window as a simple box. Where one fills an "
+                      help="Draw every door and window as a four-cornered box (a corner window as "
+                           "one box per leg). Where one fills an "
                            "opening, the opening is cut and the door's own geometry is never "
                            "converted, which is much faster on detailed models; otherwise the "
                            "element is cut and boxed. Rows keep the door/window's type and name")
@@ -265,7 +284,11 @@ Run this script by its path, as above - it is not installed as a command.
     # Load naming conversion if provided
     naming_conversion = {}
     if args.naming_conversion:
-        naming_conversion = load_naming_conversion(args.naming_conversion)
+        try:
+            naming_conversion = load_naming_conversion(args.naming_conversion)
+        except NamingConversionError as exc:
+            print(f"\n❌ {exc}")
+            return 2
         print(f"Loaded {len(naming_conversion)} naming conversions")
 
     # Setup context
