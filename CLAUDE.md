@@ -116,6 +116,11 @@ Dependencies are in `requirements.txt` (ifcopenshell, shapely, trimesh, numpy, p
 ## Working Agreements
 
 - **Verify on real data.** `pytest` covers the IFC path now and is the first gate — but it is not the last one. Geometry can pass every assertion and still be visibly wrong, so a change is not "done" until it has also been run against the Schependomlaan example and the resulting geometry/image inspected.
+- **Every reported failure gets a regression test.** Whatever the source (a user's comment,
+  a bad plan, a red CI run): reproduce it, open an issue, write the test, and watch it
+  **fail on the unfixed code** before fixing. The test must run in CI, so it uses a committed
+  model or a constructed shape; a check that only runs on private models protects nobody.
+  Assert on what the user receives (CSV rows, exit code, log line), not only on internals.
 - **Never commit** `output/`, generated PNG/CSV, or new large IFC files.
 - **Land finished work as a PR — no need to ask first.** Branch, push, open the PR;
   that is what "done" looks like here, and a local branch is not something anyone

@@ -14,8 +14,9 @@ import numpy as np
 import networkx as nx
 from ifcopenshell.util.element import get_decomposition
 from shapely.geometry import Polygon, LineString
-from shapely.ops import polygonize, unary_union
+from shapely.ops import polygonize, split, unary_union
 import shapely.affinity
+import shapely.geometry.polygon
 from tqdm import tqdm
 from multiprocessing import Pool, cpu_count
 
@@ -638,6 +639,24 @@ def get_room_type(element, naming_conversion=None):
 
     # Apply cleaning even to "Unknown"
     return clean_room_type("Unknown")
+
+
+def report_room_names(rows, naming_conversion):
+    """
+    Say how many of a storey's rooms the table recognised, and which names it lacks.
+
+    Only when a table was given: without one nothing was meant to be translated.
+    """
+    rooms = [row for row in rows if row[0] == "IfcSpace"]
+    if not naming_conversion or not rooms:
+        return
+    missing = Counter(row[3][len("remaining_"):] for row in rooms
+                      if row[3].startswith("remaining_"))
+    line = f"  Room names: {len(rooms) - sum(missing.values())} of {len(rooms)} recognised"
+    if missing:
+        line += "; not in the naming conversion: " + ", ".join(
+            f"{name} ({n})" for name, n in missing.most_common())
+    print(line)
 
 
 def get_room_name_original(element):
@@ -1294,6 +1313,48 @@ def box_polygon(polygons):
     return box if isinstance(box, Polygon) and not box.is_empty else None
 
 
+# Below this share of its rectangle, an opening is a shape of its own rather than a
+# rectangle with reveals. On the model of #61 nothing lies in between: ordinary
+# openings fill about 90% or more, corner windows 80% or less.
+BOX_FILL = 0.85
+# Square metres a rectangle may overstate before splitting is worth it; without this
+# a short leg is cut again around its own lips, into slivers centimetres wide.
+BOX_EXCESS = 0.05
+
+
+def boxes_around(polygon, depth=3):
+    """
+    A polygon as four-cornered boxes: its minimum rotated rectangle, normally.
+
+    A corner window's opening is an L, and one rectangle around that would cover
+    the room inside the corner. So a polygon that fills too little of its rectangle
+    is cut in two at the inner corner that leaves the best-filling pair.
+    """
+    box = polygon.minimum_rotated_rectangle
+    if (depth == 0 or polygon.area >= BOX_FILL * box.area
+            or box.area - polygon.area < BOX_EXCESS):
+        return [box]
+
+    ring = shapely.geometry.polygon.orient(polygon).exterior.coords[:-1]
+    reach = polygon.length
+    best, best_fill = None, polygon.area / box.area
+    for i, (x, y) in enumerate(ring):
+        (px, py), (nx_, ny_) = ring[i - 1][:2], ring[(i + 1) % len(ring)][:2]
+        if (x - px) * (ny_ - y) - (y - py) * (nx_ - x) >= 0:
+            continue    # an outer corner (the ring runs counter-clockwise)
+        for dx, dy in ((x - px, y - py), (nx_ - x, ny_ - y)):
+            scale = reach / math.hypot(dx, dy)
+            line = LineString([(x - dx * scale, y - dy * scale),
+                               (x + dx * scale, y + dy * scale)])
+            parts = [p for p in split(polygon, line).geoms if p.area > 1e-6]
+            fill = polygon.area / sum(p.minimum_rotated_rectangle.area for p in parts)
+            if len(parts) > 1 and fill > best_fill:
+                best, best_fill = parts, fill
+    if best is None:
+        return [box]
+    return [b for part in best for b in boxes_around(part, depth - 1)]
+
+
 def _cut_at(mesh, engine, height):
     """Polygons where a mesh crosses the plane, [] if it does not reach it."""
     if mesh is None:
@@ -1311,8 +1372,8 @@ def opening_box_polygons(element, processor, model, height):
 
     Returns (polygons, source) with source 'opening', 'element' or None.
     'opening': the door fills an IfcOpeningElement, whose cut at the plane is the
-    gap in the wall; the door's own (often very detailed) geometry is never
-    converted. 'element': no opening, or it does not reach the plane, so the
+    gap in the wall, boxed because it is modelled with reveals and lips (#61);
+    the door's own (often very detailed) geometry is never converted. 'element': no opening, or it does not reach the plane, so the
     door/window itself is cut and replaced by the rectangle around the cut.
     None: neither reaches the plane.
     """
@@ -1325,8 +1386,8 @@ def opening_box_polygons(element, processor, model, height):
             # in a wall of two leaves); merge them so one door is one box.
             merged = unary_union(cut).simplify(0)
             parts = list(merged.geoms) if hasattr(merged, "geoms") else [merged]
-            return [part for part in parts if isinstance(part, Polygon)
-                    and not part.is_empty], "opening"
+            return [b for part in parts if isinstance(part, Polygon) and not part.is_empty
+                    for b in boxes_around(part)], "opening"
 
     mesh = processor.process_ifc_element(element, model)
     box = box_polygon(_cut_at(mesh, processor.engine, height))
@@ -1558,6 +1619,7 @@ def process_storeys(context):
         if storey_spaces:
             print(f"  Extracted {len(storey_spaces) - len(space_failures)} of "
                   f"{len(storey_spaces)} space outline(s)")
+            report_room_names(level_polygons, context.get("naming_conversion"))
         for space, reason in space_failures:
             print(f"  ⚠️  No geometry for IfcSpace {space.id()} "
                   f"{space.Name or '(unnamed)'!r} [{space_representations(space)}]: {reason}")
@@ -1671,6 +1733,7 @@ def process_storeys_space_only(context):
 
         print(f"  Extracted {len(level_polygons)} valid space polygons "
               f"({len(failures)} without geometry)")
+        report_room_names(level_polygons, naming_conversion)
 
         # Name every space that produced nothing, with what it actually carries.
         # A bare "skipped" count reads like filtering rather than data loss.
